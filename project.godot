@@ -1,0 +1,13 @@
+; Engine configuration file.
+config_version=5
+
+[application]
+
+config/name="gdmob"
+config/description="Crowd animation for Godot 4: baked bone textures on MultiMesh, tiers and an animation budget."
+run/main_scene="res://demo/benchmark.tscn"
+config/features=PackedStringArray("4.5")
+
+[editor_plugins]
+
+enabled=PackedStringArray("res://addons/gdmob/plugin.cfg")

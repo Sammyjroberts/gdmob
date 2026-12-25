@@ -1,0 +1,8 @@
+.godot/
+*.import
+!addons/gdmob/icon.svg.import
+/build/
+native/godot-cpp
+native/.sconsign.dblite
+native/src/*.o
+native/src/*.os

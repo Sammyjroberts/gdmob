@@ -1,0 +1,16 @@
+#!/usr/bin/env python
+# Builds the optional native core into addons/gdmob/bin.
+#   scons platform=linux target=template_release
+#   scons platform=windows target=template_release            (MSVC, or use_mingw=yes)
+# Needs godot-cpp (branch 4.5) at native/godot-cpp or GODOT_CPP=/path.
+import os
+
+godot_cpp = os.environ.get("GODOT_CPP", "godot-cpp")
+env = SConscript(os.path.join(godot_cpp, "SConstruct"))
+env.Append(CPPPATH=["src/"])
+sources = Glob("src/*.cpp")
+library = env.SharedLibrary(
+    "../addons/gdmob/bin/libgdmob{}{}".format(env["suffix"], env["SHLIBSUFFIX"]),
+    source=sources,
+)
+Default(library)
