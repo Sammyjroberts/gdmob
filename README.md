@@ -4,7 +4,7 @@ Crowd animation for Godot 4. Draw thousands of animated characters, keep real
 AnimationTree bodies only where they matter, and spend a fixed slice of each
 frame on the rest.
 
-Status: 0.3.2, early. Everything works in GDScript and shaders alone, so it
+Status: 0.4.0, early. Everything works in GDScript and shaders alone, so it
 runs on every platform and all three renderers with nothing to compile. An
 optional native core (C++, Windows and Linux binaries included) makes large
 moving crowds cheap.
@@ -110,6 +110,24 @@ gdmob has its own simplifier (quadric error edge collapse). It works on
 positions, so the split vertices along hard edges, UV seams and material
 borders do not stop it, and it measures error in poses from the baked clips
 as well as the bind pose, so joints keep the loops they bend with.
+
+### Characters driven by an AnimationTree
+
+`MobBaker` reads the clips of an AnimationPlayer. When the motion you want
+only exists as the output of an AnimationTree, blend spaces or IK, record it:
+
+```gdscript
+var rec := MobRecorder.new(skeleton)
+rec.start("walk")
+for i in 90:
+    await get_tree().process_frame       # the game animates the character
+rec.stop(true)                           # true: cut to one loop
+var rig := MobBaker.bake(character, {"animations": rec.animations})
+```
+
+Step the character at 30 fps while recording (one skeleton update is one
+frame). Meshes that hang from a `BoneAttachment3D`, such as hats, pouches or
+a held weapon, are baked into the character as well.
 
 ### Characters made of many meshes
 

@@ -19,6 +19,7 @@ func _initialize() -> void:
 	_test_clip_order()
 	await _test_merge()
 	_test_real_characters()
+	await _test_attachments_and_recording()
 	_test_native_matches_script()
 	await _test_bone_pose()
 	await _test_heroes()
@@ -802,3 +803,77 @@ func _test_real_characters() -> void:
 		check(roots.size() > 1, "%s has UV seams (%d islands)" % [file, roots.size()])
 		check(mixed == 0, "%s: %d of %d simplified triangles mix UV islands" % [file, mixed, out_index.size() / 3])
 		scene.free()
+
+
+## Hats and pouches on BoneAttachment3D nodes are baked in, and a clip
+## recorded from the live skeleton bakes the same as the clip itself.
+func _test_attachments_and_recording() -> void:
+	var body := MobMannequin.build()
+	root.add_child(body)
+	var skel: Skeleton3D = body.get_node("Skeleton3D")
+	var holder := BoneAttachment3D.new()
+	skel.add_child(holder)
+	holder.bone_name = "head"
+	var hat := MeshInstance3D.new()
+	hat.name = "Hat"
+	hat.mesh = BoxMesh.new()
+	hat.mesh.size = Vector3(0.3, 0.1, 0.3)
+	hat.transform = Transform3D(Basis(Vector3.UP, 0.4), Vector3(0, 0.3, 0.02))
+	holder.add_child(hat)
+	var hidden := MeshInstance3D.new()
+	hidden.name = "Hidden"
+	hidden.mesh = BoxMesh.new()
+	hidden.visible = false
+	holder.add_child(hidden)
+	await process_frame
+	var plain := MobBaker.bake(body, {"attachments": false})
+	var rig := MobBaker.bake(body)
+	var body_tris: int = plain.parts[0].surface_get_arrays(0)[Mesh.ARRAY_INDEX].size() / 3
+	var tris := 0
+	for s in rig.parts[0].get_surface_count():
+		tris += rig.parts[0].surface_get_arrays(s)[Mesh.ARRAY_INDEX].size() / 3
+	check(rig.parts.size() == 1 and tris == body_tris + 12, "the hat is baked into the character (%d triangles, body %d)" % [tris, body_tris])
+	check(rig.slot_count == plain.slot_count + 1 and rig.bake_error < 0.002, "the hat rides its own rigid slot")
+	check(MobBaker.bake(body, {"exclude": PackedStringArray(["Hat"])}).slot_count == plain.slot_count, "exclude leaves a mesh out")
+	# The hat's corners follow the head bone exactly.
+	var loose := MobBaker.bake(body, {"merge": false})
+	var hat_part: Mesh = loose.parts[1]
+	var hv: PackedVector3Array = hat_part.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+	var slot := int(hat_part.surface_get_arrays(0)[Mesh.ARRAY_CUSTOM0][0])
+	var run := loose.find_clip(&"run")
+	_pose(body, &"run", 7 / 30.0)
+	await process_frame
+	var head := skel.get_bone_global_pose(skel.find_bone("head"))
+	var src: PackedVector3Array = hat.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+	var worst := 0.0
+	for v in hv.size():
+		var got: Vector3 = loose.get_slot_transform(slot, loose.clips[run].start + 7) * hv[v]
+		worst = maxf(worst, got.distance_to(head * (hat.transform * src[v])))
+	near(worst, 0.0, 0.002, "hat follows the head")
+
+	# Record the walk from the live skeleton and bake the recording.
+	var player: AnimationPlayer = body.get_node("AnimationPlayer")
+	player.callback_mode_process = AnimationMixer.ANIMATION_CALLBACK_MODE_PROCESS_MANUAL
+	player.play(&"walk")
+	player.seek(0.0, true)
+	await process_frame
+	var rec := MobRecorder.new(skel)
+	rec.start("walk")
+	rec.capture()
+	for i in 44:
+		player.advance(1.0 / 30.0)
+		await process_frame
+	var anim := rec.stop(true)
+	var walk_len: float = player.get_animation(&"walk").length
+	near(anim.length, walk_len, 0.035, "the recording is cut to one walk cycle")
+	var recorded := MobBaker.bake(body, {"animations": rec.animations, "attachments": false})
+	check(recorded != null and recorded.clips.size() == 1 and recorded.clips[0].loop, "a recording bakes on its own")
+	var walk := plain.find_clip(&"walk")
+	worst = 0.0
+	for f in mini(recorded.clips[0].frames, plain.clips[walk].frames):
+		for sl in plain.slot_count:
+			var a := plain.get_slot_transform(sl, plain.clips[walk].start + f) * Vector3(0.2, 1.0, 0.1)
+			var b := recorded.get_slot_transform(sl, recorded.clips[0].start + f) * Vector3(0.2, 1.0, 0.1)
+			worst = maxf(worst, a.distance_to(b))
+	near(worst, 0.0, 0.004, "the recorded walk matches the clip")
+	body.queue_free()

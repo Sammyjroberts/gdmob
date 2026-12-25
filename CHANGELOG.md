@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0
+
+- `MobRecorder`: records a live skeleton (AnimationTree, blend spaces, IK and
+  other skeleton modifiers) into clips the baker takes, cut to one loop.
+- `animations` bake option: bake given clips instead of an AnimationPlayer's.
+- Meshes on a `BoneAttachment3D` (hats, pouches, held items) are baked into
+  the character. `attachments: false` turns it off; `exclude` leaves named
+  meshes out; hidden meshes are skipped.
+
 ## 0.3.2
 
 - Cheaper quaternion expansion in the skinning shader.

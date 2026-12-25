@@ -37,17 +37,31 @@ const STANDARD_SHADER := "res://addons/gdmob/shaders/gdmob_standard.gdshader"
 ## [br]- [code]verify[/code] (bool, default true) and [code]max_error[/code]
 ##   (metres, default 0.005): fail the bake if the texture does not reproduce
 ##   the true skinning.
+## [br]- [code]animations[/code] (Dictionary, name to Animation): clips to
+##   bake instead of an AnimationPlayer's, for example ones recorded from an
+##   AnimationTree with [MobRecorder].
+## [br]- [code]attachments[/code] (bool, default true): also bake plain meshes
+##   that hang from a [BoneAttachment3D] (hats, pouches, a held weapon). They
+##   become part of the character, moving rigidly with their bone.
+## [br]- [code]exclude[/code] (PackedStringArray): names of mesh nodes to
+##   leave out. Hidden meshes are always left out.
 ## [br]- [code]player[/code] (AnimationPlayer): overrides the search.
 ## [br]- [code]skeleton[/code] (Skeleton3D): overrides the search.
 static func bake(root: Node, options: Dictionary = {}) -> MobRig:
 	var skeleton: Skeleton3D = options.get("skeleton", _find(root, "Skeleton3D"))
-	var player: AnimationPlayer = options.get("player", _find(root, "AnimationPlayer"))
 	if skeleton == null:
 		push_error("MobBaker: no Skeleton3D under %s" % root.name)
 		return null
-	if player == null:
-		push_error("MobBaker: no AnimationPlayer under %s" % root.name)
-		return null
+	var library: Dictionary = options.get("animations", {})
+	var player: AnimationPlayer = null
+	if library.is_empty():
+		player = options.get("player", _find(root, "AnimationPlayer"))
+		if player == null:
+			push_error("MobBaker: no AnimationPlayer under %s" % root.name)
+			return null
+		library = {}
+		for clip_name in player.get_animation_list():
+			library[String(clip_name)] = player.get_animation(clip_name)
 	var fps: float = options.get("fps", 30.0)
 
 	var rig := MobRig.new()
@@ -63,7 +77,10 @@ static func bake(root: Node, options: Dictionary = {}) -> MobRig:
 	var sources := []
 	var remaps := []
 	var materials := {}
+	var exclude: PackedStringArray = options.get("exclude", PackedStringArray())
 	for mi: MeshInstance3D in _skinned_meshes(root, skeleton):
+		if not mi.visible or exclude.has(String(mi.name)):
+			continue
 		var remap := _slots_for(mi, skeleton, slot_key, slot_bone, slot_bind)
 		var surfaces := []
 		for s in mi.mesh.get_surface_count():
@@ -74,6 +91,23 @@ static func bake(root: Node, options: Dictionary = {}) -> MobRig:
 		rig.parts.append(baked[0])
 		rig.part_variants.append(part_variants.get(String(mi.name), -1))
 		reach = maxf(reach, baked[1])
+	if options.get("attachments", true):
+		for found in _attached_meshes(skeleton):
+			var mi: MeshInstance3D = found[0]
+			if exclude.has(String(mi.name)):
+				continue
+			# A slot with no bind pose: vertices are stored in the bone's space.
+			var key := "%d|rigid" % found[1]
+			if not slot_key.has(key):
+				slot_key[key] = slot_bone.size()
+				slot_bone.append(found[1])
+				slot_bind.append(Transform3D.IDENTITY)
+			var baked := _bake_attachment(mi, found[2], slot_key[key], materials)
+			rig.parts.append(baked[0])
+			rig.part_variants.append(part_variants.get(String(mi.name), -1))
+			sources.append(baked[1])
+			remaps.append(PackedInt32Array([slot_key[key]]))
+			reach = maxf(reach, baked[2])
 	if rig.parts.is_empty():
 		push_error("MobBaker: no skinned MeshInstance3D uses %s" % skeleton.name)
 		return null
@@ -88,8 +122,8 @@ static func bake(root: Node, options: Dictionary = {}) -> MobRig:
 	var aliases: Dictionary = options.get("aliases", {})
 	var names := wanted.duplicate()
 	if names.is_empty():
-		for clip_name in player.get_animation_list():
-			if clip_name != &"RESET":
+		for clip_name in library:
+			if clip_name != "RESET":
 				names.append(clip_name)
 	for alias in aliases:
 		if not names.has(alias):
@@ -101,10 +135,10 @@ static func bake(root: Node, options: Dictionary = {}) -> MobRig:
 			# Filled in below, once the clip it points at has its rows.
 			rig.clips.append({"name": String(clip_name), "alias": String(aliases[clip_name])})
 			continue
-		if not player.has_animation(clip_name):
+		if not library.has(String(clip_name)):
 			push_error("MobBaker: no animation named '%s'" % clip_name)
 			return null
-		var anim := player.get_animation(clip_name)
+		var anim: Animation = library[String(clip_name)]
 		var loop := anim.loop_mode != Animation.LOOP_NONE
 		var frames := maxi(1, roundi(anim.length * fps)) if loop else maxi(1, ceili(anim.length * fps - 0.0001) + 1)
 		rig.clips.append({
@@ -144,10 +178,10 @@ static func bake(root: Node, options: Dictionary = {}) -> MobRig:
 	var hi := -Vector3.INF
 	var skew := 0.0
 	var mirrored := false
-	var skel_path := player.get_node_or_null(player.root_node)
+	var skel_path: Node = player.get_node_or_null(player.root_node) if player else null
 	# Bones a clip does not animate take the RESET pose if there is one, else
 	# the rest pose. That is what a deterministic AnimationPlayer does.
-	var reset: Animation = player.get_animation(&"RESET") if player.has_animation(&"RESET") else null
+	var reset: Animation = library.get("RESET")
 	var reset_tracks := _bone_tracks(reset, skeleton, skel_path) if reset else []
 	for ci in anims.size():
 		var anim := anims[ci]
@@ -986,6 +1020,102 @@ static func _bake_mesh(mi: MeshInstance3D, remap: PackedInt32Array, skeleton: Sk
 			materials[mat] = mat if mat is ShaderMaterial else make_material(mat)
 		out.surface_set_material(s, materials[mat])
 	return [out, reach]
+
+
+## [[mesh node, bone, bone_from_mesh]] for every plain mesh that hangs from a
+## BoneAttachment3D of the skeleton.
+static func _attached_meshes(skeleton: Skeleton3D) -> Array:
+	var out := []
+	for child in skeleton.get_children():
+		var holder := child as BoneAttachment3D
+		if holder == null or holder.bone_idx < 0:
+			continue
+		var stack: Array[Node] = [holder]
+		while not stack.is_empty():
+			var n: Node = stack.pop_back()
+			if n is Node3D and not n.visible:
+				continue
+			stack.append_array(n.get_children())
+			var mi := n as MeshInstance3D
+			if mi == null or mi.mesh == null or mi.skin != null or mi.mesh.get_surface_count() == 0:
+				continue
+			if (mi.mesh.surface_get_arrays(0) as Array)[Mesh.ARRAY_BONES] != null:
+				continue
+			# The attachment node sits on the bone, so the path up to it is the
+			# mesh's place in the bone's space.
+			var xf := Transform3D.IDENTITY
+			var at: Node = mi
+			while at != holder:
+				xf = (at as Node3D).transform * xf
+				at = at.get_parent()
+			out.append([mi, holder.bone_idx, xf])
+	return out
+
+
+## Returns [mesh, source surfaces, reach] for a rigid mesh on one slot.
+static func _bake_attachment(mi: MeshInstance3D, xf: Transform3D, slot: int, materials: Dictionary) -> Array:
+	var out := ArrayMesh.new()
+	out.resource_name = mi.name
+	var sources := []
+	var reach := 0.0
+	var flags := (Mesh.ARRAY_CUSTOM_RGBA_FLOAT << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT) \
+			| (Mesh.ARRAY_CUSTOM_RGBA_FLOAT << Mesh.ARRAY_FORMAT_CUSTOM1_SHIFT)
+	var turn := xf.basis.inverse().transposed()
+	for s in mi.mesh.get_surface_count():
+		var src := mi.mesh.surface_get_arrays(s)
+		var arrays := []
+		arrays.resize(Mesh.ARRAY_MAX)
+		var verts: PackedVector3Array = src[Mesh.ARRAY_VERTEX]
+		var moved := PackedVector3Array()
+		moved.resize(verts.size())
+		var c0 := PackedFloat32Array()
+		var c1 := PackedFloat32Array()
+		c0.resize(verts.size() * 4)
+		c1.resize(verts.size() * 4)
+		var bones := PackedInt32Array()
+		bones.resize(verts.size() * 4)
+		for v in verts.size():
+			moved[v] = xf * verts[v]
+			reach = maxf(reach, moved[v].length())
+			c0[v * 4] = slot
+			c1[v * 4] = 1.0
+		arrays[Mesh.ARRAY_VERTEX] = moved
+		if src[Mesh.ARRAY_NORMAL] != null:
+			var normals: PackedVector3Array = src[Mesh.ARRAY_NORMAL].duplicate()
+			for v in normals.size():
+				normals[v] = (turn * normals[v]).normalized()
+			arrays[Mesh.ARRAY_NORMAL] = normals
+		if src[Mesh.ARRAY_TANGENT] != null:
+			var tangents: PackedFloat32Array = src[Mesh.ARRAY_TANGENT].duplicate()
+			for v in tangents.size() / 4:
+				var t := (xf.basis * Vector3(tangents[v * 4], tangents[v * 4 + 1], tangents[v * 4 + 2])).normalized()
+				tangents[v * 4] = t.x
+				tangents[v * 4 + 1] = t.y
+				tangents[v * 4 + 2] = t.z
+			arrays[Mesh.ARRAY_TANGENT] = tangents
+		for a in [Mesh.ARRAY_COLOR, Mesh.ARRAY_TEX_UV, Mesh.ARRAY_TEX_UV2]:
+			arrays[a] = src[a]
+		var index = src[Mesh.ARRAY_INDEX]
+		arrays[Mesh.ARRAY_INDEX] = index if index != null else PackedInt32Array(range(verts.size()))
+		arrays[Mesh.ARRAY_CUSTOM0] = c0
+		arrays[Mesh.ARRAY_CUSTOM1] = c1
+		out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], {}, flags)
+		var mat := mi.get_active_material(s)
+		if not materials.has(mat):
+			materials[mat] = mat if mat is ShaderMaterial else make_material(mat)
+		out.surface_set_material(s, materials[mat])
+		# What the bake check skins: the same points, wholly on bind 0.
+		var weights := PackedFloat32Array()
+		weights.resize(verts.size() * 4)
+		for v in verts.size():
+			weights[v * 4] = 1.0
+		var source := []
+		source.resize(Mesh.ARRAY_MAX)
+		source[Mesh.ARRAY_VERTEX] = moved
+		source[Mesh.ARRAY_BONES] = bones
+		source[Mesh.ARRAY_WEIGHTS] = weights
+		sources.append(source)
+	return [out, sources, reach]
 
 
 ## [[track, type, bone]] for every transform track that drives the skeleton.
