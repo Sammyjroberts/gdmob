@@ -49,13 +49,16 @@ void gdmob_fetch(int slot, int frame, out vec4 a, out vec4 b, out vec4 c) {
 	if (gdmob_layout.z == 3) {
 		c = texelFetch(gdmob_bones, p + ivec2(2, 0), 0);
 	} else {
+		// Quaternion (a) and translation + uniform scale (b) to matrix rows.
 		vec4 q = a;
-		vec3 x = gdmob_rotate(q, vec3(b.w, 0.0, 0.0));
-		vec3 y = gdmob_rotate(q, vec3(0.0, b.w, 0.0));
-		vec3 z = gdmob_rotate(q, vec3(0.0, 0.0, b.w));
-		a = vec4(x.x, y.x, z.x, b.x);
-		c = vec4(x.z, y.z, z.z, b.z);
-		b = vec4(x.y, y.y, z.y, b.y);
+		vec3 q2 = q.xyz * 2.0 * b.w;
+		vec3 qx = q.x * q2;
+		vec3 qy = q.y * q2;
+		vec3 qw = q.w * q2;
+		float qzz = q.z * q2.z;
+		a = vec4(b.w - qy.y - qzz, qx.y - qw.z, qx.z + qw.y, b.x);
+		c = vec4(qx.z - qw.y, qy.z + qw.x, b.w - qx.x - qy.y, b.z);
+		b = vec4(qx.y + qw.z, b.w - qx.x - qzz, qy.z - qw.x, b.y);
 	}
 }
 

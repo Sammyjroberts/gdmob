@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.2
+
+- Cheaper quaternion expansion in the skinning shader.
+- The full suite (546 headless checks, 42 GPU comparisons) also passes on
+  Windows with Godot 4.8 on Vulkan, native core included.
+
 ## 0.3.1
 
 First public version.
@@ -19,6 +25,5 @@ First public version.
 - Checks: headless suite and a GPU comparison against the engine's skinning,
   on a test mannequin and on two real characters.
 
-Known gaps: the Windows binary is cross-compiled and lightly tested; no
-macOS, mobile or web binaries yet; one clip plus a crossfade per member (no
+Known gaps: no macOS, mobile or web binaries yet; one clip plus a crossfade per member (no
 blend trees or masks).

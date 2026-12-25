@@ -4,7 +4,7 @@ Crowd animation for Godot 4. Draw thousands of animated characters, keep real
 AnimationTree bodies only where they matter, and spend a fixed slice of each
 frame on the rest.
 
-Status: 0.3.1, early. Everything works in GDScript and shaders alone, so it
+Status: 0.3.2, early. Everything works in GDScript and shaders alone, so it
 runs on every platform and all three renderers with nothing to compile. An
 optional native core (C++, Windows and Linux binaries included) makes large
 moving crowds cheap.
@@ -168,7 +168,7 @@ void vertex() {
   distance and on-screen tiers, staggered updates, and pressure that slows far
   characters first when over budget. Skipped time is carried, not lost.
 
-## Limits in 0.1
+## Current limits
 
 - Bones a clip does not animate take the RESET pose, else the rest pose.
 - No blend trees, layers or masks on crowd members: one clip plus a crossfade.
