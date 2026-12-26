@@ -5,7 +5,8 @@ extends Node
 ##
 ## Register any [AnimationPlayer] or [AnimationTree]. The budget takes over
 ## its clock and advances it every frame when it matters and every Nth frame
-## when it does not, by distance to the camera and whether it is on screen.
+## when it does not, by how large it is on screen: distance to the camera,
+## shortened by any zoom, and whether it is in view at all.
 ## Skipped time is not lost: each update advances by the time since the last
 ## one. Updates are staggered so they never pile onto the same frame, and when
 ## the measured cost goes over [member budget_ms] the far characters slow down
@@ -20,14 +21,36 @@ extends Node
 @export var tier_distances := PackedFloat32Array([12.0, 25.0, 50.0, 100.0])
 ## Frames between updates inside each limit, then one more for beyond the last.
 @export var tier_intervals := PackedInt32Array([1, 2, 4, 8, 16])
-## Interval multiplier for characters outside the camera view.
+## Interval multiplier for characters outside every camera's view.
 @export var offscreen_factor := 4
+## Frames a character must stay out of view before it is slowed, so a quick
+## glance away costs nothing. It speeds up again the moment it is re-checked
+## in view.
+@export var offscreen_delay := 15
+## Radius in metres of the sphere that stands in for a body in the view
+## test, centred [member body_radius] above the anchor. A character counts as
+## on screen while any part of that sphere is.
+@export var body_radius := 1.0
+## The tier distances are metres as seen through a camera with this vertical
+## field of view, in degrees. A narrower view (a scope, aiming down sights)
+## makes a character larger on screen, so it counts as closer by the same
+## factor: at 10x zoom a target 300 m away is treated like one at 30 m.
+## 0 turns this off and uses plain distance.
+@export var reference_fov := 75.0
+## A character moves to a slower tier only once it is this fraction past the
+## tier's limit, and comes back at the limit itself. Stops one standing on a
+## boundary from flipping between rates. 0.1 = 10%.
+@export var hysteresis := 0.1
 ## No character waits longer than this many frames.
 @export var max_interval := 30
 ## Characters this close always update every frame, whatever the load.
 @export var protect_distance := 6.0
 ## Camera to measure from. Empty uses the viewport's current 3D camera.
 @export var camera: Camera3D
+## More cameras that show the characters, such as a scope or a security
+## screen drawn in a SubViewport. A character gets the best rate any camera
+## earns it. See [method add_camera].
+@export var extra_cameras: Array[Camera3D] = []
 ## How many characters have their tier re-checked each frame.
 @export var rescore_per_frame := 32
 
@@ -43,6 +66,7 @@ var _lookup := {}
 var _frame := 0
 var _cursor := 0
 var _serial := 0
+var _views: Array = []  # [origin, distance scale, frustum planes] per camera, this frame
 
 
 class Entry:
@@ -52,6 +76,8 @@ class Entry:
 	var significance := 1.0
 	var forced := 0
 	var interval := 1
+	var tier := -1  # not scored yet
+	var unseen := 0  # frame it was first found out of view, 0 = in view
 	var offset := 0
 	var pending := 0.0
 	var old_mode := 0
@@ -77,7 +103,8 @@ func register(mixer: AnimationMixer, anchor: Node3D = null, skeleton: Skeleton3D
 	e.offset = _serial
 	_lookup[mixer] = e
 	_entries.append(e)
-	_score(e, _camera())
+	_look()
+	_score(e)
 
 
 ## Gives the mixer its own clock back.
@@ -111,6 +138,18 @@ func set_forced_interval(mixer: AnimationMixer, interval: int) -> void:
 			e.interval = interval
 
 
+## Adds a camera that also shows the characters (a scope's SubViewport
+## camera, a mirror, a monitor). Remove it when it stops drawing, or a
+## character it points at keeps its fast rate for nothing.
+func add_camera(extra: Camera3D) -> void:
+	if not extra_cameras.has(extra):
+		extra_cameras.append(extra)
+
+
+func remove_camera(extra: Camera3D) -> void:
+	extra_cameras.erase(extra)
+
+
 ## Frames between updates for a mixer right now, or 0 if it is not registered.
 func get_interval(mixer: AnimationMixer) -> int:
 	var e: Entry = _lookup.get(mixer)
@@ -126,10 +165,10 @@ func _process(delta: float) -> void:
 		return
 
 	# Re-check a slice of the tiers each frame, round robin.
-	var cam := _camera()
+	_look()
 	for _k in mini(rescore_per_frame, n):
 		_cursor = (_cursor + 1) % n
-		_score(_entries[_cursor], cam)
+		_score(_entries[_cursor])
 
 	var start := Time.get_ticks_usec()
 	var updates := 0
@@ -172,24 +211,75 @@ func _camera() -> Camera3D:
 	return vp.get_camera_3d() if vp else null
 
 
-func _score(e: Entry, cam: Camera3D) -> void:
+## Reads every camera once: where it is, how much it magnifies, and its
+## view planes. Scoring an entry then touches no camera.
+func _look() -> void:
+	_views.clear()
+	var cams: Array[Camera3D] = []
+	var main := _camera()
+	if main:
+		cams.append(main)
+	for extra in extra_cameras:
+		if extra and is_instance_valid(extra) and extra != main:
+			cams.append(extra)
+	for cam in cams:
+		if not cam.is_inside_tree():
+			continue
+		var zoom := 1.0
+		if reference_fov > 0.0 and cam.projection == Camera3D.PROJECTION_PERSPECTIVE:
+			zoom = tan(deg_to_rad(cam.fov) * 0.5) / tan(deg_to_rad(reference_fov) * 0.5)
+		_views.append([cam.global_position, zoom, cam.get_frustum()])
+
+
+func _score(e: Entry) -> void:
 	if e.forced > 0:
 		e.interval = e.forced
 		return
-	if cam == null or e.anchor == null or not is_instance_valid(e.anchor) or not e.anchor.is_inside_tree():
+	if _views.is_empty() or e.anchor == null or not is_instance_valid(e.anchor) or not e.anchor.is_inside_tree():
 		e.interval = 1
 		return
 	var pos := e.anchor.global_position
-	var real := pos.distance_to(cam.global_position)
+	var centre := pos + Vector3(0.0, body_radius, 0.0)
+	var real := INF
+	var seen_d := INF  # nearest, after zoom, among the cameras that see it
+	var any_d := INF  # the same over every camera
+	for view in _views:
+		var d := pos.distance_to(view[0])
+		real = minf(real, d)
+		d *= view[1]
+		any_d = minf(any_d, d)
+		var inside := true
+		for plane: Plane in view[2]:
+			if plane.distance_to(centre) > body_radius:
+				inside = false
+				break
+		if inside:
+			seen_d = minf(seen_d, d)
 	var interval := 1
 	if real > protect_distance:
-		var d := real * e.significance * pressure
-		interval = tier_intervals[tier_intervals.size() - 1]
-		for t in tier_distances.size():
-			if d <= tier_distances[t]:
-				interval = tier_intervals[t]
-				break
-		# A point 2 m up stands in for the body; cheap and good enough.
-		if not cam.is_position_in_frustum(pos + Vector3.UP):
-			interval *= offscreen_factor
+		var visible := seen_d < INF
+		var d := (seen_d if visible else any_d) * e.significance * pressure
+		var tier := _tier(d)
+		if e.tier >= 0 and tier > e.tier:
+			# Slower only once clearly past the limit.
+			tier = maxi(e.tier, _tier(d / (1.0 + hysteresis)))
+		e.tier = tier
+		interval = tier_intervals[mini(tier, tier_intervals.size() - 1)]
+		if visible:
+			e.unseen = 0
+		else:
+			if e.unseen == 0:
+				e.unseen = _frame + 1
+			if _frame + 1 - e.unseen >= offscreen_delay:
+				interval *= offscreen_factor
+	else:
+		e.tier = 0
+		e.unseen = 0
 	e.interval = clampi(interval, 1, max_interval)
+
+
+func _tier(d: float) -> int:
+	for t in tier_distances.size():
+		if d <= tier_distances[t]:
+			return t
+	return tier_distances.size()

@@ -16,6 +16,16 @@ extends RefCounted
 ## A frame is taken each time the skeleton finishes updating, modifiers
 ## included, so advance the character at a steady step (one frame per
 ## [member fps]) while recording.
+##
+## The skeleton only finishes updating at the end of a frame. A loop that
+## calls [code]advance()[/code] many times without waiting for a frame in
+## between records nothing, and [method stop] then returns null with a
+## warning. [method record] does the stepping and the waiting for you:
+##
+## [codeblock]
+## tree.callback_mode_process = AnimationMixer.ANIMATION_CALLBACK_MODE_PROCESS_MANUAL
+## await rec.record("walk", 90, tree.advance, true)
+## [/codeblock]
 
 ## Frames per second the recording is stepped at.
 var fps := 30.0
@@ -50,7 +60,30 @@ func capture() -> void:
 	_frames.append(pose)
 
 
-## Ends the clip and returns it. With [param loop], the recording is cut
+## Records a whole clip: [param frames] frames, waiting one rendered frame
+## for each so the skeleton has really updated. [param step] is called with
+## the frame time (1 / [member fps]) before each wait; pass an
+## AnimationMixer's [code]advance[/code] when it is in manual mode, or
+## nothing when the game animates the character itself. Await it.
+## The skeleton must be inside the scene tree.
+func record(clip: String, frames: int, step := Callable(), loop := false, min_length := 0.3) -> Animation:
+	if not _skeleton.is_inside_tree():
+		push_error("MobRecorder: the skeleton must be in the scene tree to record")
+		return null
+	var tree := _skeleton.get_tree()
+	if step.is_valid():
+		step.call(0.0)
+		await tree.process_frame
+	start(clip)
+	for i in frames:
+		if step.is_valid():
+			step.call(1.0 / fps)
+		await tree.process_frame
+	return stop(loop, min_length)
+
+
+## Ends the clip and returns it, or null if no frame was taken (see the note
+## on waiting for frames at the top). With [param loop], the recording is cut
 ## where the pose comes back closest to its first frame (after at least
 ## [param min_length] seconds), so a walk recorded for a few seconds becomes
 ## exactly one cycle.
@@ -59,6 +92,7 @@ func stop(loop := false, min_length := 0.3) -> Animation:
 		_skeleton.skeleton_updated.disconnect(capture)
 	var count := _frames.size()
 	if count == 0:
+		push_warning("MobRecorder: '%s' has no frames. A skeleton updates at the end of a frame, so wait for one (await get_tree().process_frame) after each step, or use record()." % _name)
 		return null
 	if loop and count > 2:
 		var best := count

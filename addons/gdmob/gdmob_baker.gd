@@ -9,6 +9,9 @@ extends RefCounted
 
 const MAX_ROWS := 4096
 const STANDARD_SHADER := "res://addons/gdmob/shaders/gdmob_standard.gdshader"
+const MAPS_SHADER := "res://addons/gdmob/shaders/gdmob_standard_maps.gdshader"
+## Masks for BaseMaterial3D.TextureChannel: red, green, blue, alpha, grey.
+const _CHANNELS: Array[Vector4] = [Vector4(1, 0, 0, 0), Vector4(0, 1, 0, 0), Vector4(0, 0, 1, 0), Vector4(0, 0, 0, 1), Vector4(1, 1, 1, 0) / 3.0]
 
 
 ## Bakes [param root]. Options:
@@ -79,7 +82,7 @@ static func bake(root: Node, options: Dictionary = {}) -> MobRig:
 	var materials := {}
 	var exclude: PackedStringArray = options.get("exclude", PackedStringArray())
 	for mi: MeshInstance3D in _skinned_meshes(root, skeleton):
-		if not mi.visible or exclude.has(String(mi.name)):
+		if not _shown(mi, root) or exclude.has(String(mi.name)):
 			continue
 		var remap := _slots_for(mi, skeleton, slot_key, slot_bone, slot_bind)
 		var surfaces := []
@@ -92,17 +95,22 @@ static func bake(root: Node, options: Dictionary = {}) -> MobRig:
 		rig.part_variants.append(part_variants.get(String(mi.name), -1))
 		reach = maxf(reach, baked[1])
 	if options.get("attachments", true):
-		for found in _attached_meshes(skeleton):
+		for found in _attached_meshes(root, skeleton):
 			var mi: MeshInstance3D = found[0]
-			if exclude.has(String(mi.name)):
+			if not _shown(mi, root) or exclude.has(String(mi.name)):
 				continue
-			# A slot with no bind pose: vertices are stored in the bone's space.
-			var key := "%d|rigid" % found[1]
+			# Vertices are stored where they sit at rest, like a skinned
+			# mesh's, on the same slot a skinned mesh bound to this bone at
+			# rest uses. Bounds stay sane and the simplifier sees the mesh in
+			# its real place, not piled up at the origin.
+			var rest := skeleton.get_bone_global_rest(found[1])
+			var bind := rest.affine_inverse()
+			var key := "%d|%s" % [found[1], str(bind)]
 			if not slot_key.has(key):
 				slot_key[key] = slot_bone.size()
 				slot_bone.append(found[1])
-				slot_bind.append(Transform3D.IDENTITY)
-			var baked := _bake_attachment(mi, found[2], slot_key[key], materials)
+				slot_bind.append(bind)
+			var baked := _bake_attachment(mi, rest * found[2], slot_key[key], materials)
 			rig.parts.append(baked[0])
 			rig.part_variants.append(part_variants.get(String(mi.name), -1))
 			sources.append(baked[1])
@@ -867,16 +875,57 @@ static func _swap(cost: PackedFloat64Array, data: PackedInt32Array, a: int, b: i
 		data[b * 4 + k] = d
 
 
-## Standard crowd material that keeps a source material's colour and albedo map.
+## Standard crowd material that looks like a source material. A plain one
+## keeps colour, albedo map, roughness and metallic and uses the cheapest
+## shader. One with a normal, roughness, metallic, occlusion or emission map
+## (StandardMaterial3D or ORMMaterial3D) gets the variant that keeps them.
+## Not carried over: transparency, UV scale and offset, detail and other
+## extras; give the mesh your own ShaderMaterial for those.
 static func make_material(source: Material) -> ShaderMaterial:
 	var mat := ShaderMaterial.new()
-	mat.shader = load(STANDARD_SHADER)
-	if source is BaseMaterial3D:
-		mat.set_shader_parameter(&"albedo", source.albedo_color)
-		if source.albedo_texture:
-			mat.set_shader_parameter(&"albedo_texture", source.albedo_texture)
-		mat.set_shader_parameter(&"roughness", source.roughness)
-		mat.set_shader_parameter(&"metallic", source.metallic)
+	var base := source as BaseMaterial3D
+	if base == null:
+		mat.shader = load(STANDARD_SHADER)
+		return mat
+	var maps := {}
+	if base is ORMMaterial3D:
+		if base.orm_texture:
+			maps[&"roughness_texture"] = base.orm_texture
+			maps[&"roughness_channel"] = _CHANNELS[1]
+			maps[&"metallic_texture"] = base.orm_texture
+			maps[&"metallic_channel"] = _CHANNELS[2]
+			if base.ao_enabled:
+				maps[&"ao_texture"] = base.orm_texture
+				maps[&"ao_channel"] = _CHANNELS[0]
+	else:
+		if base.roughness_texture:
+			maps[&"roughness_texture"] = base.roughness_texture
+			maps[&"roughness_channel"] = _CHANNELS[base.roughness_texture_channel]
+		if base.metallic_texture:
+			maps[&"metallic_texture"] = base.metallic_texture
+			maps[&"metallic_channel"] = _CHANNELS[base.metallic_texture_channel]
+		if base.ao_enabled and base.ao_texture:
+			maps[&"ao_texture"] = base.ao_texture
+			maps[&"ao_channel"] = _CHANNELS[base.ao_texture_channel]
+	if base.ao_enabled and maps.has(&"ao_texture"):
+		maps[&"ao_light_affect"] = base.ao_light_affect
+	if base.normal_enabled and base.normal_texture:
+		maps[&"normal_texture"] = base.normal_texture
+		maps[&"normal_scale"] = base.normal_scale
+	if base.emission_enabled:
+		maps[&"emission"] = base.emission
+		maps[&"emission_energy"] = base.emission_energy_multiplier
+		if base.emission_texture:
+			maps[&"emission_texture"] = base.emission_texture
+			maps[&"emission_multiply"] = 1.0 if base.emission_operator == BaseMaterial3D.EMISSION_OP_MULTIPLY else 0.0
+	mat.shader = load(STANDARD_SHADER if maps.is_empty() else MAPS_SHADER)
+	mat.set_shader_parameter(&"albedo", base.albedo_color)
+	if base.albedo_texture:
+		mat.set_shader_parameter(&"albedo_texture", base.albedo_texture)
+	mat.set_shader_parameter(&"roughness", base.roughness)
+	mat.set_shader_parameter(&"metallic", base.metallic)
+	for key: StringName in maps:
+		mat.set_shader_parameter(key, maps[key])
 	return mat
 
 
@@ -1024,17 +1073,32 @@ static func _bake_mesh(mi: MeshInstance3D, remap: PackedInt32Array, skeleton: Sk
 
 ## [[mesh node, bone, bone_from_mesh]] for every plain mesh that hangs from a
 ## BoneAttachment3D of the skeleton.
-static func _attached_meshes(skeleton: Skeleton3D) -> Array:
+static func _attached_meshes(root: Node, skeleton: Skeleton3D) -> Array:
 	var out := []
-	for child in skeleton.get_children():
-		var holder := child as BoneAttachment3D
-		if holder == null or holder.bone_idx < 0:
+	var holders: Array[BoneAttachment3D] = []
+	var search: Array[Node] = [root]
+	while not search.is_empty():
+		var n: Node = search.pop_back()
+		search.append_array(n.get_children())
+		var holder := n as BoneAttachment3D
+		if holder == null:
+			continue
+		var target: Node = holder.get_parent()
+		if holder.use_external_skeleton:
+			target = holder.get_node_or_null(holder.external_skeleton)
+		if target == skeleton:
+			holders.append(holder)
+	holders.reverse()
+	for holder in holders:
+		# Outside the scene tree an attachment has not looked its bone up yet.
+		var bone := holder.bone_idx
+		if bone < 0 or bone >= skeleton.get_bone_count() or (holder.bone_name != "" and skeleton.get_bone_name(bone) != holder.bone_name):
+			bone = skeleton.find_bone(holder.bone_name)
+		if bone < 0:
 			continue
 		var stack: Array[Node] = [holder]
 		while not stack.is_empty():
 			var n: Node = stack.pop_back()
-			if n is Node3D and not n.visible:
-				continue
 			stack.append_array(n.get_children())
 			var mi := n as MeshInstance3D
 			if mi == null or mi.mesh == null or mi.skin != null or mi.mesh.get_surface_count() == 0:
@@ -1046,10 +1110,22 @@ static func _attached_meshes(skeleton: Skeleton3D) -> Array:
 			var xf := Transform3D.IDENTITY
 			var at: Node = mi
 			while at != holder:
-				xf = (at as Node3D).transform * xf
+				if at is Node3D:
+					xf = (at as Node3D).transform * xf
 				at = at.get_parent()
-			out.append([mi, holder.bone_idx, xf])
+			out.append([mi, bone, xf])
 	return out
+
+
+## False when the node or anything above it, up to but not counting the bake
+## root, is hidden. The root itself may be a hidden template.
+static func _shown(node: Node, root: Node) -> bool:
+	var at := node
+	while at != null and at != root:
+		if at is Node3D and not (at as Node3D).visible:
+			return false
+		at = at.get_parent()
+	return true
 
 
 ## Returns [mesh, source surfaces, reach] for a rigid mesh on one slot.
@@ -1061,6 +1137,9 @@ static func _bake_attachment(mi: MeshInstance3D, xf: Transform3D, slot: int, mat
 	var flags := (Mesh.ARRAY_CUSTOM_RGBA_FLOAT << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT) \
 			| (Mesh.ARRAY_CUSTOM_RGBA_FLOAT << Mesh.ARRAY_FORMAT_CUSTOM1_SHIFT)
 	var turn := xf.basis.inverse().transposed()
+	# A mirrored attachment (negative scale) turns its triangles inside out
+	# once the mirror is baked into the vertices, so wind them back.
+	var mirrored := xf.basis.determinant() < 0.0
 	for s in mi.mesh.get_surface_count():
 		var src := mi.mesh.surface_get_arrays(s)
 		var arrays := []
@@ -1092,11 +1171,19 @@ static func _bake_attachment(mi: MeshInstance3D, xf: Transform3D, slot: int, mat
 				tangents[v * 4] = t.x
 				tangents[v * 4 + 1] = t.y
 				tangents[v * 4 + 2] = t.z
+				if mirrored:
+					tangents[v * 4 + 3] = -tangents[v * 4 + 3]
 			arrays[Mesh.ARRAY_TANGENT] = tangents
 		for a in [Mesh.ARRAY_COLOR, Mesh.ARRAY_TEX_UV, Mesh.ARRAY_TEX_UV2]:
 			arrays[a] = src[a]
-		var index = src[Mesh.ARRAY_INDEX]
-		arrays[Mesh.ARRAY_INDEX] = index if index != null else PackedInt32Array(range(verts.size()))
+		var index: PackedInt32Array = src[Mesh.ARRAY_INDEX] if src[Mesh.ARRAY_INDEX] != null else PackedInt32Array(range(verts.size()))
+		if mirrored:
+			index = index.duplicate()
+			for t in index.size() / 3:
+				var swap := index[t * 3 + 1]
+				index[t * 3 + 1] = index[t * 3 + 2]
+				index[t * 3 + 2] = swap
+		arrays[Mesh.ARRAY_INDEX] = index
 		arrays[Mesh.ARRAY_CUSTOM0] = c0
 		arrays[Mesh.ARRAY_CUSTOM1] = c1
 		out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], {}, flags)

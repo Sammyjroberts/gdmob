@@ -159,7 +159,25 @@ func _real_characters(cam: Camera3D) -> void:
 		root.add_child(scene)
 		var player: AnimationPlayer = scene.find_children("*", "AnimationPlayer", true, false)[0]
 		player.deterministic = true
+		if file == "CesiumMan.glb":
+			# Give it the maps a plain bake used to drop: a glow and a
+			# roughness map. Losing either shows up as a shading difference.
+			for mi: MeshInstance3D in scene.find_children("*", "MeshInstance3D", true, false):
+				for s in mi.mesh.get_surface_count():
+					var mat := mi.get_active_material(s) as BaseMaterial3D
+					if mat == null or mat.albedo_texture == null:
+						continue
+					mat.emission_enabled = true
+					mat.emission_texture = mat.albedo_texture
+					mat.emission_energy_multiplier = 0.6
+					mat.roughness_texture = mat.albedo_texture
+					mat.roughness_texture_channel = BaseMaterial3D.TEXTURE_CHANNEL_GREEN
 		var rig := MobBaker.bake(scene)
+		if file == "CesiumMan.glb":
+			var kept := (rig.parts[0].surface_get_material(0) as ShaderMaterial).shader.resource_path.contains("_maps")
+			print("%s CesiumMan bakes with the map-keeping material" % ("ok  " if kept else "FAIL"))
+			if not kept:
+				_failed += 1
 		MobBaker.make_far_parts(rig, 0.5)
 		var centre := rig.aabb.get_center()
 		var reach := rig.aabb.size.length()

@@ -4,7 +4,7 @@ Crowd animation for Godot 4. Draw thousands of animated characters, keep real
 AnimationTree bodies only where they matter, and spend a fixed slice of each
 frame on the rest.
 
-Status: 0.4.0, early. Everything works in GDScript and shaders alone, so it
+Status: 0.4.1, early. Everything works in GDScript and shaders alone, so it
 runs on every platform and all three renderers with nothing to compile. An
 optional native core (C++, Windows and Linux binaries included) makes large
 moving crowds cheap.
@@ -46,6 +46,17 @@ func _on_enemy_spawned(enemy: Node3D) -> void:
 `budget.set_forced_interval(tree, 1)` pins a character to every frame (in a
 fight, in a cutscene). `budget.set_significance(tree, 0.25)` treats it as four
 times closer.
+
+Distance is measured the way the player sees it. A zoomed camera (a scope,
+aiming down sights) makes a far character count as near by the same factor,
+so a target filling a 10x scope animates as smoothly as one 10 times closer.
+If the scope is drawn by its own camera in a SubViewport, tell the budget
+about it with `budget.add_camera(scope_camera)` while it is up, and
+`remove_camera` when it is put away. A character is on screen while any part
+of its body is in any of the cameras, it is slowed for being out of view only
+after `offscreen_delay` frames, and it changes to a slower distance tier only
+once it is 10% past the limit (`hysteresis`), so nothing flickers between
+rates on a tier line.
 
 ### Draw a crowd
 
@@ -126,8 +137,30 @@ var rig := MobBaker.bake(character, {"animations": rec.animations})
 ```
 
 Step the character at 30 fps while recording (one skeleton update is one
-frame). Meshes that hang from a `BoneAttachment3D`, such as hats, pouches or
-a held weapon, are baked into the character as well.
+frame). A skeleton only finishes updating at the end of a frame, so a loop
+that calls `advance()` many times without an `await` between them records
+nothing (`stop()` warns and returns null). To step an AnimationTree yourself,
+let the recorder do the stepping and the waiting:
+
+```gdscript
+tree.callback_mode_process = AnimationMixer.ANIMATION_CALLBACK_MODE_PROCESS_MANUAL
+await rec.record("walk", 90, tree.advance, true)
+```
+
+Meshes that hang from a `BoneAttachment3D`, such as hats, pouches or a held
+weapon, are baked into the character as well, whether the scene is in the
+tree or not. A mesh is left out when it, or any node above it inside the
+character, is hidden.
+
+### Materials
+
+A mesh with its own `ShaderMaterial` keeps it. Any other material becomes a
+standard gdmob material: colour, albedo map, roughness and metallic, and when
+the source has them, its normal, roughness, metallic, ambient occlusion and
+emission maps (`StandardMaterial3D` or `ORMMaterial3D`). The far tier keeps
+the roughness, metallic and emission maps and drops the normal map and
+occlusion. Transparency, UV scale and detail maps are not carried over; use
+your own shader for those.
 
 ### Characters made of many meshes
 
@@ -195,8 +228,8 @@ void vertex() {
   platforms use the GDScript path.
 - Per member culling drops members outside the view, so a shadow whose
   caster is more than `cull_margin` outside the view disappears.
-- The standard shaders have no normal map; use your own fragment shader with
-  the include for full materials.
+- The standard materials are opaque and ignore UV scale and offset; use your
+  own fragment shader with the include for anything more.
 - Blend shapes are not baked.
 
 ## Measurements

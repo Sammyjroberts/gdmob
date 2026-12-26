@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.1
+
+- Bone attachments: baked from a scene that is not in the tree (the bone is
+  looked up by name), also when they sit elsewhere and point at the skeleton.
+  Their vertices are stored at rest in model space on the bone's own slot, so
+  no extra slot, sane bounds, and the simplifier sees them in place. Mirrored
+  attachments (negative scale) are wound the right way.
+- A mesh is left out of the bake when it or any node above it is hidden. This
+  now holds for skinned meshes too, not only attachments.
+- `MobRecorder.record()` steps and waits for you. `stop()` warns when no frame
+  was taken (stepping without waiting for a frame).
+- `MobBudget`: zoom counts (`reference_fov`), extra cameras such as a scope
+  (`add_camera`), 10% `hysteresis` on tier limits, `offscreen_delay` before a
+  character out of view is slowed, and the view test uses the whole body
+  (`body_radius`), not one point.
+- The default material keeps normal, roughness, metallic, occlusion and
+  emission maps (new `*_maps` shader variants; plain materials stay on the
+  cheap shaders).
+- Removed the unused `gdmob_rotate()` from the shader include.
+
 ## 0.4.0
 
 - `MobRecorder`: records a live skeleton (AnimationTree, blend spaces, IK and

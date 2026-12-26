@@ -32,10 +32,6 @@ uniform float gdmob_time = 0.0;
 
 const int GDMOB_MEMBERS_PER_ROW = 256;
 
-vec3 gdmob_rotate(vec4 q, vec3 v) {
-	return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
-}
-
 // A bone pose is the three rows of a 3x4 matrix. Quaternion texels are only
 // compression: they are expanded to rows here, and everything after this point
 // blends rows linearly. Blending quaternion and translation separately is wrong

@@ -130,15 +130,19 @@ func get_manifest() -> Dictionary:
 ## [member far_parts]; see the GDMOB_ defines in gdmob_bat.gdshaderinc.
 func instance_mesh(part: Mesh, far := false, direct := false) -> Mesh:
 	var mesh: Mesh = part.duplicate()
-	var wanted := "res://addons/gdmob/shaders/gdmob_%s%s.gdshader" % ["direct" if direct else "standard", "_far" if far else ""]
+	var stem := "res://addons/gdmob/shaders/gdmob_" + ("direct" if direct else "standard")
+	var tail := ("_far" if far else "") + ".gdshader"
 	for s in mesh.get_surface_count():
 		var mat := part.surface_get_material(s) as ShaderMaterial
 		if mat == null:
 			mat = MobBaker.make_material(part.surface_get_material(s))
 		mat = mat.duplicate()
 		var path := mat.shader.resource_path
-		if path.begins_with("res://addons/gdmob/shaders/gdmob_") and path != wanted:
-			mat.shader = load(wanted)
+		if path.begins_with("res://addons/gdmob/shaders/gdmob_"):
+			# The variant that keeps the PBR maps stays one that does.
+			var wanted := stem + ("_maps" if path.contains("_maps") else "") + tail
+			if path != wanted:
+				mat.shader = load(wanted)
 		mat.set_shader_parameter(&"gdmob_bones", get_bone_texture())
 		mat.set_shader_parameter(&"gdmob_layout", get_layout())
 		mesh.surface_set_material(s, mat)

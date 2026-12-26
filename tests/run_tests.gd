@@ -24,6 +24,7 @@ func _initialize() -> void:
 	await _test_bone_pose()
 	await _test_heroes()
 	await _test_budget()
+	_test_materials()
 	print("%d checks, %d failed" % [_checks, _failed])
 	quit(1 if _failed > 0 else 0)
 
@@ -482,6 +483,51 @@ func _test_heroes() -> void:
 	crowd.queue_free()
 
 
+func _test_materials() -> void:
+	var tex := ImageTexture.create_from_image(Image.create(4, 4, false, Image.FORMAT_RGBA8))
+	var plain := StandardMaterial3D.new()
+	plain.albedo_texture = tex
+	plain.roughness = 0.4
+	var cheap := MobBaker.make_material(plain)
+	check(cheap.shader.resource_path.ends_with("gdmob_standard.gdshader"), "a plain material gets the cheap shader")
+	var rich := StandardMaterial3D.new()
+	rich.albedo_texture = tex
+	rich.normal_enabled = true
+	rich.normal_texture = tex
+	rich.normal_scale = 0.7
+	rich.roughness_texture = tex
+	rich.roughness_texture_channel = BaseMaterial3D.TEXTURE_CHANNEL_GREEN
+	rich.metallic = 1.0
+	rich.metallic_texture = tex
+	rich.metallic_texture_channel = BaseMaterial3D.TEXTURE_CHANNEL_BLUE
+	rich.ao_enabled = true
+	rich.ao_texture = tex
+	rich.emission_enabled = true
+	rich.emission = Color(1, 0.5, 0)
+	rich.emission_energy_multiplier = 2.0
+	var kept := MobBaker.make_material(rich)
+	check(kept.shader.resource_path.ends_with("gdmob_standard_maps.gdshader"), "a material with maps gets the shader that keeps them")
+	check(kept.get_shader_parameter(&"normal_texture") == tex and is_equal_approx(kept.get_shader_parameter(&"normal_scale"), 0.7), "normal map kept")
+	check(kept.get_shader_parameter(&"roughness_texture") == tex and kept.get_shader_parameter(&"roughness_channel") == Vector4(0, 1, 0, 0), "roughness map and channel kept")
+	check(kept.get_shader_parameter(&"metallic_texture") == tex and kept.get_shader_parameter(&"metallic_channel") == Vector4(0, 0, 1, 0), "metallic map and channel kept")
+	check(kept.get_shader_parameter(&"ao_texture") == tex, "occlusion map kept")
+	check(kept.get_shader_parameter(&"emission") == Color(1, 0.5, 0) and is_equal_approx(kept.get_shader_parameter(&"emission_energy"), 2.0), "emission kept")
+	var orm := ORMMaterial3D.new()
+	orm.orm_texture = tex
+	var packed := MobBaker.make_material(orm)
+	check(packed.get_shader_parameter(&"roughness_channel") == Vector4(0, 1, 0, 0) and packed.get_shader_parameter(&"metallic_channel") == Vector4(0, 0, 1, 0), "an ORM material reads green and blue of its one map")
+	# Every tier and mode keeps the maps variant.
+	var body := MobMannequin.build()
+	body.get_node("Skeleton3D/Body").set_surface_override_material(0, rich)
+	var rig := MobBaker.bake(body)
+	for far in [false, true]:
+		for direct in [false, true]:
+			var path: String = (rig.instance_mesh(rig.parts[0], far, direct).surface_get_material(0) as ShaderMaterial).shader.resource_path
+			var want := "gdmob_%s_maps%s.gdshader" % ["direct" if direct else "standard", "_far" if far else ""]
+			check(path.ends_with(want), "maps survive on %s (got %s)" % [want, path.get_file()])
+	body.free()
+
+
 func _test_budget() -> void:
 	var budget := MobBudget.new()
 	budget.budget_ms = 0.0
@@ -522,6 +568,88 @@ func _test_budget() -> void:
 		var moved := fposmod(players[i].current_animation_position - starts[i] + 64.0, 1.0)
 		var lag := fposmod(elapsed - moved + 0.5, 1.0) - 0.5
 		check(lag > -0.02 and lag < 0.4, "player %d keeps real time (lag %f)" % [i, lag])
+
+	# A glance away costs nothing; staying away does.
+	var glance := MobMannequin.build()
+	glance.position = Vector3(0, 0, -40)
+	root.add_child(glance)
+	var glance_player: AnimationPlayer = glance.get_node("AnimationPlayer")
+	budget.register(glance_player, glance)
+	for i in 5:
+		await process_frame
+	check(budget.get_interval(glance_player) == 4, "just out of view keeps its rate for a moment, got %d" % budget.get_interval(glance_player))
+	for i in 20:
+		await process_frame
+	check(budget.get_interval(glance_player) == 16, "out of view for a while is slowed, got %d" % budget.get_interval(glance_player))
+
+	# The whole body counts, not one point: a character whose middle is just
+	# past the edge of the view is still on screen.
+	var edge_x := 40.0 * tan(deg_to_rad(cam.fov) * 0.5) * (float(root.size.x) / root.size.y)
+	glance.position = Vector3(-(edge_x + 0.6), 0, 40)
+	check(not cam.is_position_in_frustum(glance.position + Vector3.UP), "the edge test body's middle is off screen")
+	for i in 20:
+		await process_frame
+	check(budget.get_interval(glance_player) == 4, "a body half on screen is on screen, got %d" % budget.get_interval(glance_player))
+	glance.position = Vector3(-(edge_x + 3.0), 0, 40)
+	for i in 20:
+		await process_frame
+	check(budget.get_interval(glance_player) == 16, "a body wholly past the edge is not, got %d" % budget.get_interval(glance_player))
+
+	# No flipping on a tier line: slower only once clearly past it.
+	glance.position = Vector3(0, 0, 24)
+	await process_frame
+	await process_frame
+	check(budget.get_interval(glance_player) == 2, "inside the second tier")
+	glance.position = Vector3(0, 0, 26)
+	await process_frame
+	await process_frame
+	check(budget.get_interval(glance_player) == 2, "just past the limit keeps the faster rate, got %d" % budget.get_interval(glance_player))
+	glance.position = Vector3(0, 0, 29)
+	await process_frame
+	await process_frame
+	check(budget.get_interval(glance_player) == 4, "clearly past it drops a tier, got %d" % budget.get_interval(glance_player))
+	glance.position = Vector3(0, 0, 24.5)
+	await process_frame
+	await process_frame
+	check(budget.get_interval(glance_player) == 2, "back inside comes back at once")
+
+	# Zoom: a scoped camera makes a far target count as near.
+	glance.position = Vector3(0, 0, 300)
+	await process_frame
+	await process_frame
+	check(budget.get_interval(glance_player) == 16, "300 m away, unscoped, is the slowest tier")
+	var old_fov := cam.fov
+	cam.fov = 7.5  # about 12x
+	await process_frame
+	await process_frame
+	check(budget.get_interval(glance_player) == 4, "zoomed in on it, it updates like a body 25 m away, got %d" % budget.get_interval(glance_player))
+	budget.reference_fov = 0.0
+	await process_frame
+	await process_frame
+	check(budget.get_interval(glance_player) == 16, "reference_fov 0 goes back to plain distance")
+	budget.reference_fov = 75.0
+	cam.fov = old_fov
+	# A scope drawn by its own camera in a SubViewport.
+	var scope_view := SubViewport.new()
+	scope_view.size = Vector2i(64, 64)
+	root.add_child(scope_view)
+	var scope := Camera3D.new()
+	scope.fov = 3.0
+	scope_view.add_child(scope)
+	scope.global_position = Vector3(0, 1.0, 0)
+	scope.rotation.y = PI
+	budget.add_camera(scope)
+	await process_frame
+	await process_frame
+	check(budget.get_interval(glance_player) == 1, "seen through a scope camera it runs every frame, got %d" % budget.get_interval(glance_player))
+	scope.rotation.y = 0.0
+	await process_frame
+	await process_frame
+	check(budget.get_interval(glance_player) == 16, "a scope pointed elsewhere earns it nothing, got %d" % budget.get_interval(glance_player))
+	budget.remove_camera(scope)
+	scope_view.queue_free()
+	budget.unregister(glance_player)
+	glance.queue_free()
 
 	budget.set_forced_interval(players[4], 1)
 	check(budget.get_interval(players[4]) == 1, "forced interval")
@@ -833,7 +961,7 @@ func _test_attachments_and_recording() -> void:
 	for s in rig.parts[0].get_surface_count():
 		tris += rig.parts[0].surface_get_arrays(s)[Mesh.ARRAY_INDEX].size() / 3
 	check(rig.parts.size() == 1 and tris == body_tris + 12, "the hat is baked into the character (%d triangles, body %d)" % [tris, body_tris])
-	check(rig.slot_count == plain.slot_count + 1 and rig.bake_error < 0.002, "the hat rides its own rigid slot")
+	check(rig.slot_count == plain.slot_count and rig.bake_error < 0.002, "the hat shares the head's slot (%d slots, body alone %d)" % [rig.slot_count, plain.slot_count])
 	check(MobBaker.bake(body, {"exclude": PackedStringArray(["Hat"])}).slot_count == plain.slot_count, "exclude leaves a mesh out")
 	# The hat's corners follow the head bone exactly.
 	var loose := MobBaker.bake(body, {"merge": false})
@@ -850,6 +978,86 @@ func _test_attachments_and_recording() -> void:
 		var got: Vector3 = loose.get_slot_transform(slot, loose.clips[run].start + 7) * hv[v]
 		worst = maxf(worst, got.distance_to(head * (hat.transform * src[v])))
 	near(worst, 0.0, 0.002, "hat follows the head")
+	# Stored where it sits at rest, not in the head bone's own space.
+	var hat_at := skel.get_bone_global_rest(skel.find_bone("head")) * hat.transform.origin
+	var hat_mid := Vector3.ZERO
+	for v in hv:
+		hat_mid += v / hv.size()
+	near(hat_mid.distance_to(hat_at), 0.0, 0.01, "hat vertices are stored at the head")
+	check(hat_part.get_aabb().position.y > 1.0, "hat bounds sit at head height (%s)" % hat_part.get_aabb())
+
+	# A hidden group hides the skinned meshes in it, like it hides attachments.
+	var group := Node3D.new()
+	group.visible = false
+	skel.add_child(group)
+	var spare := MeshInstance3D.new()
+	spare.name = "Spare"
+	spare.mesh = skel.get_node("Body").mesh
+	spare.skin = skel.get_node("Body").skin
+	group.add_child(spare)
+	spare.skeleton = spare.get_path_to(skel)
+	var pouch_holder := BoneAttachment3D.new()
+	group.add_child(pouch_holder)
+	pouch_holder.use_external_skeleton = true
+	pouch_holder.external_skeleton = pouch_holder.get_path_to(skel)
+	pouch_holder.bone_name = "head"
+	var pouch := MeshInstance3D.new()
+	pouch.mesh = BoxMesh.new()
+	pouch_holder.add_child(pouch)
+	var tris_hidden := 0
+	var with_hidden := MobBaker.bake(body)
+	for s in with_hidden.parts[0].get_surface_count():
+		tris_hidden += with_hidden.parts[0].surface_get_arrays(s)[Mesh.ARRAY_INDEX].size() / 3
+	check(tris_hidden == tris, "meshes under a hidden parent are left out (%d triangles, want %d)" % [tris_hidden, tris])
+	group.visible = true
+	var tris_shown := 0
+	var with_shown := MobBaker.bake(body)
+	for s in with_shown.parts[0].get_surface_count():
+		tris_shown += with_shown.parts[0].surface_get_arrays(s)[Mesh.ARRAY_INDEX].size() / 3
+	check(tris_shown == tris + body_tris + 12, "shown again, both are baked, the attachment on another skeleton path too (%d)" % tris_shown)
+	group.free()
+
+	# A mirrored attachment keeps its faces pointing out.
+	var facing := func(mesh: Mesh) -> int:
+		var arrays := mesh.surface_get_arrays(0)
+		var pv: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+		var pn: PackedVector3Array = arrays[Mesh.ARRAY_NORMAL]
+		var pi: PackedInt32Array = arrays[Mesh.ARRAY_INDEX]
+		var agree := 0
+		for t in pi.size() / 3:
+			var face := (pv[pi[t * 3 + 1]] - pv[pi[t * 3]]).cross(pv[pi[t * 3 + 2]] - pv[pi[t * 3]])
+			agree += 1 if face.dot(pn[pi[t * 3]]) > 0.0 else -1
+		return agree
+	var straight: int = facing.call(hat_part)
+	hat.scale = Vector3(-1, 1, 1)
+	var flipped: int = facing.call(MobBaker.bake(body, {"merge": false}).parts[1])
+	check(absi(straight) == 12 and flipped == straight, "a mirrored attachment is wound the right way (%d, plain %d)" % [flipped, straight])
+	hat.scale = Vector3.ONE
+
+	# Outside the scene tree an attachment has not resolved its bone yet.
+	var loose_body := MobMannequin.build()
+	var loose_holder := BoneAttachment3D.new()
+	loose_holder.bone_name = "head"
+	loose_body.get_node("Skeleton3D").add_child(loose_holder)
+	var loose_hat := MeshInstance3D.new()
+	loose_hat.mesh = hat.mesh
+	loose_holder.add_child(loose_hat)
+	var packed := PackedScene.new()
+	for n in [loose_holder, loose_hat]:
+		n.owner = loose_body
+	for n in loose_body.find_children("*", "", true, false):
+		n.owner = loose_body
+	packed.pack(loose_body)
+	loose_body.free()
+	var fresh: Node3D = packed.instantiate()
+	var fresh_holder: BoneAttachment3D = fresh.get_node("Skeleton3D").find_children("*", "BoneAttachment3D", true, false)[0]
+	var off_tree := MobBaker.bake(fresh)
+	var off_tris := 0
+	if off_tree:
+		for s in off_tree.parts[0].get_surface_count():
+			off_tris += off_tree.parts[0].surface_get_arrays(s)[Mesh.ARRAY_INDEX].size() / 3
+	check(off_tris == body_tris + 12, "an attachment is baked from a scene that is not in the tree (%d triangles)" % off_tris)
+	fresh.free()
 
 	# Record the walk from the live skeleton and bake the recording.
 	var player: AnimationPlayer = body.get_node("AnimationPlayer")
@@ -876,4 +1084,16 @@ func _test_attachments_and_recording() -> void:
 			var b := recorded.get_slot_transform(sl, recorded.clips[0].start + f) * Vector3(0.2, 1.0, 0.1)
 			worst = maxf(worst, a.distance_to(b))
 	near(worst, 0.0, 0.004, "the recorded walk matches the clip")
+
+	# record() steps and waits; stepping without waiting records nothing.
+	player.play(&"walk")
+	player.seek(0.0, true)
+	var helper := MobRecorder.new(skel)
+	var by_helper: Animation = await helper.record("walk", 44, player.advance, true)
+	check(by_helper != null and absf(by_helper.length - walk_len) < 0.035, "record() makes the same one-cycle walk")
+	helper.start("rushed")
+	for i in 20:
+		player.advance(1.0 / 30.0)
+	check(helper.stop() == null and not helper.animations.has("rushed"), "stepping without waiting for a frame records nothing, and says so")
+	await process_frame
 	body.queue_free()
