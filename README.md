@@ -4,7 +4,7 @@ Crowd animation for Godot 4. Draw thousands of animated characters, keep real
 AnimationTree bodies only where they matter, and spend a fixed slice of each
 frame on the rest.
 
-Status: 0.4.1, early. Everything works in GDScript and shaders alone, so it
+Status: 0.5.0, early. Everything works in GDScript and shaders alone, so it
 runs on every platform and all three renderers with nothing to compile. An
 optional native core (C++, Windows and Linux binaries included) makes large
 moving crowds cheap.
@@ -169,6 +169,47 @@ into one mesh per variant (one surface per material), so each outfit is one
 MultiMesh. Tag meshes with `"variants": {"HatA": 0, "HatB": 1}`; untagged
 meshes are worn by every variant. `"merge": false` keeps the meshes apart.
 
+### Characters dressed from parts
+
+For a game where every character wears a different mix of gear, bake with
+`equipment` instead of `variants`:
+
+```gdscript
+var rig := MobBaker.bake(character, {"equipment": {
+    "head": ["Cap", "Helmet"],
+    "torso": ["Vest", ["Coat", "CoatBelt"]],   # an item can be several meshes
+    "legs": ["Jeans", "Shorts"],
+}})
+var id := crowd.add_member(xform, &"idle")
+crowd.set_member_equipment(id, &"head", 1)    # the helmet; -1 wears nothing
+crowd.set_member_look(id, PackedInt32Array([1, 0, 1]))
+```
+
+Unlisted meshes are the body. Every item is one mesh in one MultiMesh, and a
+member is an instance in the body's and in one item's per slot, so 4 slots
+of 5 items cost at most 21 draws per cell, not one per combination (625).
+They all read the one bone texture. With `MobBatch`, run one batch per item
+(`equip_slot`, `equip_option`) and write the wearers into it.
+
+### A second clip on part of the body
+
+Name the body parts at bake time and play a clip on one of them over the
+main clip:
+
+```gdscript
+var rig := MobBaker.bake(character, {"masks": {"upper": ["Spine"]}})
+crowd.play(id, &"walk")
+crowd.play_overlay(id, &"reload", &"upper")   # legs keep walking
+crowd.stop_overlay(id)
+```
+
+A mask is a bone and everything below it. The masked bones take the overlay
+clip's pose relative to the bone above the mask, the way an engine layers
+animations, so the upper body stays attached and rides the walk's hips.
+`get_bone_pose()` follows it, so a held weapon does too. A Dictionary of
+bone to weight (`{"Spine": 0.5, "Chest": 1.0}`) feathers the join. The far
+tier ignores overlays, and direct mode has none.
+
 ### Real bodies up close
 
 Set `hero_scene` on the crowd to a scene with the same clip names. The
@@ -222,10 +263,14 @@ void vertex() {
 ## Current limits
 
 - Bones a clip does not animate take the RESET pose, else the rest pose.
-- No blend trees, layers or masks on crowd members: one clip plus a crossfade.
-- Motion vectors cover member movement but not the baked animation.
+- No blend trees on crowd members: one clip plus a crossfade, and one
+  masked overlay clip. A new overlay replaces the old one without a blend.
+- Motion vectors follow the baked animation in direct mode (set the buffer
+  every frame) and, with `animated_motion_vectors` on, in `MobCrowd`. Off by
+  default there, because with cell culling it uploads every cell each frame.
 - Native binaries are built for Windows and Linux x86_64 only so far. Other
-  platforms use the GDScript path.
+  platforms use the GDScript path, which does the same things slower
+  (simplifying a mesh takes about ten times as long).
 - Per member culling drops members outside the view, so a shadow whose
   caster is more than `cull_margin` outside the view disappears.
 - The standard materials are opaque and ignore UV scale and offset; use your

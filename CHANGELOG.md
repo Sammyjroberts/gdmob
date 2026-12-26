@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.0
+
+- Equipment: the `equipment` bake option and `set_member_equipment()` /
+  `set_member_look()`. A member wears the body and one item per slot; every
+  item is one MultiMesh however items are combined. `MobBatch` has
+  `equip_slot` and `equip_option`.
+- Overlays: the `masks` bake option and `play_overlay()` / `stop_overlay()`
+  play a second clip on part of the body (an upper body that reloads while
+  the legs walk), layered in bone space like an engine does. Near tier only.
+- Motion vectors that follow the animation: `animated_motion_vectors` on
+  `MobCrowd`; direct mode has them without doing anything.
+- The mesh simplifier's inner loop also lives in the native core and makes
+  the same mesh as the GDScript one, about ten times faster.
+- The member table has five texels per member (was three) and the native
+  core has new methods, so update the binaries together with the scripts.
+  Custom shaders only need the new include.
+
 ## 0.4.1
 
 - Bone attachments: baked from a scene that is not in the tree (the bone is

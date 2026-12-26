@@ -12,3 +12,7 @@ if [ -z "${DISPLAY:-}" ]; then
 	RUN="xvfb-run -a"
 fi
 $RUN "$GODOT" --path . --rendering-driver "${GDMOB_DRIVER:-opengl3}" -s tests/render_check.gd
+# Motion vectors need the Forward+ renderer: GDMOB_MOTION_VECTORS=1 runs that check too.
+if [ -n "${GDMOB_MOTION_VECTORS:-}" ]; then
+	$RUN "$GODOT" --path . --rendering-driver vulkan --fixed-fps 30 -s tests/motion_vector_check.gd
+fi

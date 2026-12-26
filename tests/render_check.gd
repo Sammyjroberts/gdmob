@@ -138,11 +138,72 @@ func _initialize() -> void:
 		_compare(shots[0], shots[1], "%s mid-crossfade quat vs affine" % ("direct" if direct else "crowd"))
 		if _out != "":
 			shots[1].save_png("%s/crossfade_%s.png" % [_out, "direct" if direct else "crowd"])
+	await _overlay(body, player)
 	body.queue_free()
 	body2.queue_free()
 	await _real_characters(cam)
 	print("render check: %d failed" % _failed)
 	quit(1 if _failed > 0 else 0)
+
+
+## A masked overlay must draw what an engine draws when it layers the two
+## clips bone by bone: wave on the spine and everything below it, walk on the
+## rest. Also with the main clip mid crossfade.
+func _overlay(body: Node3D, player: AnimationPlayer) -> void:
+	var skel: Skeleton3D = body.get_node("Skeleton3D")
+	var rig := MobBaker.bake(body, {"masks": {"upper": ["spine"]}})
+	var top := skel.find_bone("spine")
+	var locals := {}
+	for clip: StringName in [&"walk", &"wave"]:
+		player.play(clip)
+		player.seek(0.5 if clip == &"wave" else 0.2, true)
+		player.pause()
+		var pose: Array[Transform3D] = []
+		for b in skel.get_bone_count():
+			pose.append(skel.get_bone_pose(b))
+		locals[clip] = pose
+	player.stop()
+	player.active = false
+	for b in skel.get_bone_count():
+		var masked := false
+		var at := b
+		while at >= 0:
+			masked = masked or at == top
+			at = skel.get_bone_parent(at)
+		var local: Transform3D = locals[&"wave" if masked else &"walk"][b]
+		skel.set_bone_pose_position(b, local.origin)
+		skel.set_bone_pose_rotation(b, local.basis.get_rotation_quaternion())
+		skel.set_bone_pose_scale(b, local.basis.get_scale())
+	body.visible = true
+	var want := await _grab()
+	body.visible = false
+	for per_member in [false, true]:
+		var crowd := MobCrowd.new()
+		crowd.rig = rig
+		crowd.time_scale = 0.0
+		crowd.culling = 1 if per_member else 0
+		crowd.far_distance = 0.0
+		root.add_child(crowd)
+		var id := crowd.add_member(Transform3D.IDENTITY, &"walk", 0.2)
+		crowd.play_overlay(id, &"wave", &"upper", 0.0, 1.0, 0.5)
+		var got := await _grab()
+		_compare(want, got, "overlay: wave on the upper body over walk%s" % (", per member" if per_member else ""))
+		if _out != "":
+			got.save_png("%s/overlay.png" % _out)
+		# Without the overlay it must not look like that.
+		crowd.stop_overlay(id, 0.0)
+		var plain := await _grab()
+		var differs := 0
+		for y in range(0, plain.get_height(), 2):
+			for x in range(0, plain.get_width(), 2):
+				if not plain.get_pixel(x, y).is_equal_approx(got.get_pixel(x, y)):
+					differs += 1
+		print("%s overlay changes the picture (%d sampled pixels differ)" % ["ok  " if differs > 200 else "FAIL", differs])
+		if differs <= 200:
+			_failed += 1
+		crowd.queue_free()
+		await process_frame
+	player.active = true
 
 
 ## Real art: four weights per vertex, UV seams, textures, odd scales. The far

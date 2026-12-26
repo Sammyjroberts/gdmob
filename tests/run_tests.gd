@@ -25,6 +25,9 @@ func _initialize() -> void:
 	await _test_heroes()
 	await _test_budget()
 	_test_materials()
+	await _test_equipment()
+	_test_native_simplifier()
+	await _test_overlay()
 	print("%d checks, %d failed" % [_checks, _failed])
 	quit(1 if _failed > 0 else 0)
 
@@ -481,6 +484,227 @@ func _test_heroes() -> void:
 	cam.queue_free()
 	await process_frame
 	crowd.queue_free()
+
+
+## A character dressed from parts: body plus one option per slot.
+func _test_equipment() -> void:
+	var src := MobMannequin.build()
+	var skel: Skeleton3D = src.get_node("Skeleton3D")
+	var body: MeshInstance3D = skel.get_node("Body")
+	for part_name in ["CapA", "HelmetB", "Vest", "Coat", "CoatBelt"]:
+		var part := MeshInstance3D.new()
+		part.name = part_name
+		part.mesh = body.mesh
+		part.skin = body.skin
+		skel.add_child(part)
+		part.skeleton = NodePath("..")
+	var equipment := {"head": ["CapA", "HelmetB"], "torso": ["Vest", ["Coat", "CoatBelt"]]}
+	var rig := MobBaker.bake(src, {"equipment": equipment})
+	var names := []
+	for part in rig.parts:
+		names.append(part.resource_name)
+	check(names == ["Body", "CapA", "HelmetB", "Vest", "torso_1"], "one mesh for the body and one per item: %s" % [names])
+	check(Array(rig.equip_slots) == ["head", "torso"] and Array(rig.part_equip) == [-1, 0, 1, 1024, 1025], "slots and options are recorded: %s" % [rig.part_equip])
+	check(rig.get_group_count() == 5 and rig.get_equip_group(1, 1) == 4 and rig.get_equip_group(0, 2) == -1, "five draw groups")
+	check(rig.get_equip_option_count(0) == 2 and rig.find_equip_slot(&"torso") == 1, "slots can be asked about")
+	check(MobBaker.bake(src, {"equipment": {"head": ["Nope"]}}) == null, "an unknown mesh name fails the bake")
+	check(MobBaker.bake(src, {"equipment": equipment, "variants": {"CapA": 0}}) == null, "equipment and variants do not mix")
+	MobBaker.make_far_parts(rig, 0.5)
+	check(rig.far_parts.size() == 5, "far parts line up with the parts")
+
+	for mode in [0, 1, 2]:
+		if mode == 2 and not ClassDB.class_exists(&"MobCore"):
+			continue
+		var label: String = ["cells", "per member", "native core"][mode]
+		var crowd := MobCrowd.new()
+		crowd.rig = rig
+		crowd.culling = 0 if mode == 0 else 1
+		crowd.use_native = mode == 2
+		crowd.far_distance = 0.0
+		root.add_child(crowd)
+		# Members worn per mesh name, summed over everything the crowd draws.
+		var worn := func() -> Dictionary:
+			crowd.flush()
+			var out := {}
+			if mode == 0:
+				for cell in crowd._cells.values():
+					for mm: MultiMesh in cell.multimeshes:
+						out[mm.mesh.resource_name] = out.get(mm.mesh.resource_name, 0) + cell.ids.size()
+			else:
+				for g in rig.get_group_count():
+					for i in rig.parts.size():
+						if rig.get_part_group(i) == g:
+							out[rig.parts[i].resource_name] = crowd.bucket_counts[g * 2]
+			return out
+		var a := crowd.add_member(Transform3D.IDENTITY, &"walk")
+		var b := crowd.add_member(Transform3D(Basis(), Vector3(1, 0, 0)), &"walk")
+		var c := crowd.add_member(Transform3D(Basis(), Vector3(2, 0, 0)), &"walk")
+		crowd.set_member_equipment(b, &"head", 1)
+		crowd.set_member_look(c, PackedInt32Array([0, -1]))
+		var got: Dictionary = worn.call()
+		check(got.get("Body", 0) == 3 and got.get("CapA", 0) == 2 and got.get("HelmetB", 0) == 1 and got.get("Vest", 0) == 2 and got.get("torso_1", 0) == 0,
+				"%s: each item is drawn for its wearers only: %s" % [label, got])
+		check(crowd.get_member_equipment(b, &"head") == 1 and crowd.get_member_equipment(c, 1) == -1, "%s: equipment can be read back" % label)
+		crowd.set_member_equipment(a, &"torso", 1)
+		crowd.set_member_transform(b, Transform3D(Basis(), Vector3(500, 0, 500)))
+		got = worn.call()
+		check(got.get("Body", 0) == 3 and got.get("HelmetB", 0) == 1 and got.get("Vest", 0) == 1 and got.get("torso_1", 0) == 1,
+				"%s: changing an item and moving keeps the counts right: %s" % [label, got])
+		crowd.set_member_hidden(a, true)
+		crowd.set_member_color(b, Color.RED)
+		crowd.remove_member(b)
+		crowd.set_member_hidden(a, false)
+		got = worn.call()
+		check(got.get("Body", 0) == 2 and got.get("HelmetB", 0) == 0 and got.get("CapA", 0) == 2 and got.get("torso_1", 0) == 1,
+				"%s: a removed member leaves every item: %s" % [label, got])
+		var again := crowd.add_member(Transform3D.IDENTITY, &"idle")
+		check(crowd.get_member_equipment(again, 0) == 0 and crowd.get_member_equipment(again, 1) == 0, "%s: a reused id starts in the first options" % label)
+		crowd.free()
+
+	for case in [[-1, 0, "Body"], [0, 1, "HelmetB"], [1, 1, "torso_1"]]:
+		var batch := MobBatch.new()
+		batch.rig = rig
+		batch.equip_slot = case[0]
+		batch.equip_option = case[1]
+		batch.capacity = 4
+		root.add_child(batch)
+		var drawn := []
+		for child in batch.get_children():
+			drawn.append((child as MultiMeshInstance3D).multimesh.mesh.resource_name)
+		check(drawn == [case[2]], "a batch draws one item: %s" % [drawn])
+		batch.free()
+	src.free()
+
+
+## The C++ collapse loop is a port of the GDScript one: same mesh out.
+func _test_native_simplifier() -> void:
+	if not ClassDB.class_exists(&"MobCore"):
+		print("native core not loaded: skipping its simplifier check")
+		return
+	for file in ["Fox.glb", "CesiumMan.glb"]:
+		var doc := GLTFDocument.new()
+		var state := GLTFState.new()
+		doc.append_from_file(ProjectSettings.globalize_path("res://tests/assets/" + file), state)
+		var scene: Node3D = doc.generate_scene(state)
+		var rig := MobBaker.bake(scene)
+		var made := []
+		for native in [true, false]:
+			MobBaker.use_native = native
+			made.append(MobBaker.simplify_parts(rig, 0.3))
+		MobBaker.use_native = true
+		var same: bool = made[0].size() == made[1].size()
+		var tris := 0
+		for i in made[0].size():
+			for surf in made[0][i].get_surface_count():
+				var a: Array = made[0][i].surface_get_arrays(surf)
+				var b: Array = made[1][i].surface_get_arrays(surf)
+				tris += a[Mesh.ARRAY_INDEX].size() / 3
+				for k in [Mesh.ARRAY_VERTEX, Mesh.ARRAY_INDEX, Mesh.ARRAY_TEX_UV, Mesh.ARRAY_CUSTOM0]:
+					if a[k] != b[k]:
+						same = false
+		check(same and tris > 0, "%s: the native simplifier makes the same mesh as the script one (%d triangles)" % [file, tris])
+		scene.free()
+
+
+## Local bone poses of the mannequin for a clip at a time, read from the
+## engine's own player.
+func _locals(body: Node3D, clip: StringName, t: float) -> Array[Transform3D]:
+	var skel: Skeleton3D = body.get_node("Skeleton3D")
+	_pose(body, clip, t)
+	var out: Array[Transform3D] = []
+	for b in skel.get_bone_count():
+		out.append(skel.get_bone_pose(b))
+	return out
+
+
+## Model-space joint transforms of a layered pose done the way an engine
+## does it: masked bones take their local pose from [param over].
+func _layered(skel: Skeleton3D, base: Array[Transform3D], over: Array[Transform3D], root_bone: String) -> Array[Transform3D]:
+	var top := skel.find_bone(root_bone)
+	var out: Array[Transform3D] = []
+	for b in skel.get_bone_count():
+		var masked := false
+		var at := b
+		while at >= 0:
+			if at == top:
+				masked = true
+			at = skel.get_bone_parent(at)
+		var local := over[b] if masked else base[b]
+		var parent := skel.get_bone_parent(b)
+		out.append(out[parent] * local if parent >= 0 else local)
+	return out
+
+
+func _test_overlay() -> void:
+	var body := MobMannequin.build()
+	root.add_child(body)
+	await process_frame
+	var skel: Skeleton3D = body.get_node("Skeleton3D")
+	check(MobBaker.bake(body, {"masks": {"upper": ["no_such_bone"]}}) == null, "a mask naming a missing bone fails the bake")
+	var rig := MobBaker.bake(body, {"masks": {"upper": ["spine"], "soft": {"spine": 0.5, "arm_r": 1.0}}})
+	check(rig.masks.size() == 2 and rig.find_mask(&"upper") == 0 and rig.find_mask(&"soft") == 1, "masks are baked")
+	var spine := rig.find_slot("spine")
+	var hips := rig.find_slot("hips")
+	var hand := rig.find_slot("forearm_r")
+	check(rig.masks[0].weights[spine] == 1.0 and rig.masks[0].weights[hips] == 0.0 and rig.masks[0].pivots[hand] == hips, "the mask covers the spine and below and hangs from the hips")
+	check(rig.masks[1].weights[spine] == 0.5 and rig.masks[1].weights[hand] == 1.0 and rig.masks[1].weights[rig.find_slot("head")] == 0.5, "a feathered mask takes the nearest named bone's weight")
+	check(rig.get_mask_texture().get_width() == rig.slot_count and rig.get_mask_texture().get_height() == 2, "the mask texture has a row per mask")
+
+	var crowd := MobCrowd.new()
+	crowd.rig = rig
+	crowd.time_scale = 0.0
+	root.add_child(crowd)
+	var id := crowd.add_member(Transform3D.IDENTITY, &"walk", 0.2)
+	crowd.play_overlay(id, &"wave", &"upper", 0.0, 1.0, 0.5)
+	check(crowd.get_member_overlay(id) == &"wave", "the overlay can be read back")
+	var want := _layered(skel, _locals(body, &"walk", 0.2), _locals(body, &"wave", 0.5), "spine")
+	var plain := _layered(skel, _locals(body, &"walk", 0.2), _locals(body, &"walk", 0.2), "spine")
+	var worst := 0.0
+	var moved := 0.0
+	for b in skel.get_bone_count():
+		var slot := rig.find_slot(skel.get_bone_name(b))
+		var got := crowd.get_bone_pose(id, skel.get_bone_name(b))
+		worst = maxf(worst, got.origin.distance_to(want[b].origin))
+		worst = maxf(worst, (got.basis * Vector3(0.3, 0.2, 0.1)).distance_to(want[b].basis * Vector3(0.3, 0.2, 0.1)))
+		var skin := crowd.get_skin_transform(id, slot) * Vector3(0.2, 1.0, 0.1)
+		worst = maxf(worst, skin.distance_to(want[b] * rig.slot_rests[slot].affine_inverse() * Vector3(0.2, 1.0, 0.1)))
+		moved = maxf(moved, want[b].origin.distance_to(plain[b].origin))
+	near(worst, 0.0, 0.003, "the upper body waves while the legs walk, as an engine would layer it")
+	check(moved > 0.2, "the layered pose really differs from the plain walk (%f m)" % moved)
+
+	# Changing the main clip or rebasing the clock does not jump the overlay.
+	var before := crowd._overlay_phase(id)
+	crowd._time += 0.1
+	crowd.play(id, &"run", 0.0, 1.0, 0.3)
+	near(crowd._overlay_phase(id), before + 0.1 * 30.0, 0.001, "a new main clip leaves the overlay where it was")
+	crowd.set_member_speed(id, 2.0)
+	near(crowd._overlay_phase(id), before + 0.1 * 30.0, 0.001, "a speed change leaves the overlay where it was")
+	var skin_before := crowd.get_skin_transform(id, hand) * Vector3.ONE
+	crowd._rebase()
+	near((crowd.get_skin_transform(id, hand) * Vector3.ONE).distance_to(skin_before), 0.0, 0.0001, "rebasing the clock does not move the overlay")
+
+	# Fades: half way in is between the two, stopping returns to the main clip.
+	var other := crowd.add_member(Transform3D.IDENTITY, &"walk", 0.2)
+	crowd.set_member_speed(other, 0.0)  # hold the main pose still under the fades
+	var base_at := crowd.get_skin_transform(other, hand) * Vector3.ONE
+	crowd.play_overlay(other, &"wave", &"upper", 1.0, 0.0, 0.5)
+	near((crowd.get_skin_transform(other, hand) * Vector3.ONE).distance_to(base_at), 0.0, 0.0001, "an overlay starts from the main pose")
+	crowd._time += 0.5
+	var half := crowd.get_skin_transform(other, hand) * Vector3.ONE
+	crowd._time += 0.5
+	var full := crowd.get_skin_transform(other, hand) * Vector3.ONE
+	near(half.distance_to((base_at + full) * 0.5), 0.0, 0.002, "half way through the fade is half way between")
+	crowd.stop_overlay(other, 0.4)
+	near((crowd.get_skin_transform(other, hand) * Vector3.ONE).distance_to(full), 0.0, 0.0001, "stopping starts from the full overlay")
+	crowd._time += 0.2
+	crowd.play_overlay(other, &"wave", &"upper", 0.4, 0.0, 0.5)
+	near((crowd.get_skin_transform(other, hand) * Vector3.ONE).distance_to((base_at + full) * 0.5), 0.0, 0.002, "playing again mid fade-out turns round in place")
+	crowd.stop_overlay(other, 0.4)
+	crowd._time += 0.5
+	near((crowd.get_skin_transform(other, hand) * Vector3.ONE).distance_to(base_at), 0.0, 0.0001, "a stopped overlay ends on the main pose")
+	check(crowd.get_member_overlay(other) == &"", "and reads back as none")
+	crowd.free()
+	body.queue_free()
 
 
 func _test_materials() -> void:

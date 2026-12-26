@@ -18,6 +18,13 @@ extends Node3D
 @export var rig: MobRig
 ## Which variant's meshes to draw (see [member MobRig.part_variants]).
 @export var variant := 0
+## For a rig baked with the [code]equipment[/code] option: which slot this
+## batch draws (index into [member MobRig.equip_slots]), or -1 for the body.
+## The game runs one batch per item it shows and writes the wearers into it;
+## they all share the rig's one bone texture.
+@export var equip_slot := -1
+## The option of [member equip_slot] this batch draws.
+@export var equip_option := 0
 ## Draw the rig's far meshes with the cheaper far shader.
 @export var far := false
 ## Meshes to draw instead of the rig's own, for extra distance tiers. Give
@@ -45,8 +52,13 @@ func _ready() -> void:
 		parts = meshes
 		# Only a list that lines up with the rig's parts can be filtered.
 		variants = rig.part_variants if meshes.size() == rig.parts.size() else PackedInt32Array()
+	var group := rig.get_equip_group(equip_slot, equip_option) if equip_slot >= 0 else 0
+	var lined_up := meshes.is_empty() or meshes.size() == rig.parts.size()
 	for i in parts.size():
-		if i < variants.size() and variants[i] >= 0 and variants[i] != variant:
+		if rig.uses_equipment():
+			if lined_up and rig.get_part_group(i) != group:
+				continue
+		elif i < variants.size() and variants[i] >= 0 and variants[i] != variant:
 			continue
 		var mm := MultiMesh.new()
 		mm.transform_format = MultiMesh.TRANSFORM_3D

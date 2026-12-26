@@ -6,6 +6,7 @@ shader_type spatial;
 #define GDMOB_INFLUENCES 2
 #define GDMOB_NO_INTERPOLATION
 #define GDMOB_NO_CROSSFADE
+#define GDMOB_NO_OVERLAY
 #include "res://addons/gdmob/shaders/gdmob_bat.gdshaderinc"
 #include "res://addons/gdmob/shaders/gdmob_surface.gdshaderinc"
 

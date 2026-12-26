@@ -44,6 +44,19 @@ extends Resource
 @export var far_parts: Array[Mesh] = []
 ## Variant of each far part, like [member part_variants].
 @export var far_part_variants := PackedInt32Array()
+## Names of the equipment slots (head, torso, ...) when the rig was baked
+## with the [code]equipment[/code] option. A member then wears the body plus
+## one option per slot, each drawn by its own MultiMesh, so 4 slots of 5
+## options cost at most 21 draws per cell, not 625.
+@export var equip_slots := PackedStringArray()
+## Per part: -1 for the body every member wears, else slot * 1024 + option.
+## Far parts line up with [member parts] one to one.
+@export var part_equip := PackedInt32Array()
+## Body masks from the baker's [code]masks[/code] option, for
+## [method MobCrowd.play_overlay]. Each has a name, a weight per slot (0 = not
+## in the mask) and a pivot slot per slot: the bone above the mask, which the
+## overlay pose hangs from (-1 = none).
+@export var masks: Array[Dictionary] = []
 ## Bounds of the character over every baked frame, in model space.
 @export var aabb := AABB()
 
@@ -51,6 +64,7 @@ extends Resource
 @export var bake_error := 0.0
 
 var _texture: ImageTexture
+var _mask_texture: ImageTexture
 var _cpu := PackedFloat32Array()
 var _clip_index := {}
 
@@ -60,6 +74,26 @@ func get_bone_texture() -> ImageTexture:
 	if _texture == null and bone_image != null:
 		_texture = ImageTexture.create_from_image(bone_image)
 	return _texture
+
+
+## Index of a mask by name, or -1.
+func find_mask(mask: StringName) -> int:
+	for i in masks.size():
+		if masks[i].name == String(mask):
+			return i
+	return -1
+
+
+## The masks as a texture for the shader: x = slot, y = mask, red = weight,
+## green = pivot slot + 1.
+func get_mask_texture() -> ImageTexture:
+	if _mask_texture == null:
+		var img := Image.create_empty(maxi(1, slot_count), maxi(1, masks.size()), false, Image.FORMAT_RGF)
+		for m in masks.size():
+			for s in slot_count:
+				img.set_pixel(s, m, Color(masks[m].weights[s], masks[m].pivots[s] + 1, 0.0))
+		_mask_texture = ImageTexture.create_from_image(img)
+	return _mask_texture
 
 
 ## Index of a clip by name, or -1.
@@ -121,6 +155,61 @@ func get_manifest() -> Dictionary:
 		"row_total": frame_total, "tex_width": bone_image.get_width(),
 		"tex_height": bone_image.get_height(), "bones": Array(slot_bones), "clips": out,
 	}
+
+
+## True when members wear one option per equipment slot instead of a variant.
+func uses_equipment() -> bool:
+	return not equip_slots.is_empty()
+
+
+## Index of an equipment slot by name, or -1.
+func find_equip_slot(slot: StringName) -> int:
+	return equip_slots.find(String(slot))
+
+
+## How many options a slot has.
+func get_equip_option_count(slot: int) -> int:
+	var n := 0
+	for code in part_equip:
+		if code >= 0 and code / 1024 == slot:
+			n = maxi(n, code % 1024 + 1)
+	return n
+
+
+## Draw groups: members that share a group share a MultiMesh. With equipment,
+## group 0 is the body and every (slot, option) pair has its own; without,
+## a group is a variant.
+func get_group_count() -> int:
+	if uses_equipment():
+		var n := 1
+		for s in equip_slots.size():
+			n += get_equip_option_count(s)
+		return n
+	var most := 1
+	for v in part_variants:
+		most = maxi(most, v + 1)
+	return most
+
+
+## The group of one option of a slot, or -1 if the slot has no such option.
+func get_equip_group(slot: int, option: int) -> int:
+	if slot < 0 or slot >= equip_slots.size() or option < 0 or option >= get_equip_option_count(slot):
+		return -1
+	var g := 1
+	for s in slot:
+		g += get_equip_option_count(s)
+	return g + option
+
+
+## The group that draws a part (see [method get_group_count]); -1 means every
+## group does. [param far] reads the far parts' tags.
+func get_part_group(part: int, far := false) -> int:
+	if uses_equipment():
+		if part >= part_equip.size() or part_equip[part] < 0:
+			return 0
+		return get_equip_group(part_equip[part] / 1024, part_equip[part] % 1024)
+	var tags := far_part_variants if far and not far_parts.is_empty() else part_variants
+	return tags[part] if part < tags.size() else -1
 
 
 ## A private copy of a baked mesh, with materials bound to this rig's bone

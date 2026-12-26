@@ -8,6 +8,10 @@ extends RefCounted
 ## does not need to be in the tree and no mixer has to run.
 
 const MAX_ROWS := 4096
+## Use the native core for mesh simplifying when its binary is present. The
+## GDScript path gives the same kind of result, some thirty times slower.
+static var use_native := true
+
 const STANDARD_SHADER := "res://addons/gdmob/shaders/gdmob_standard.gdshader"
 const MAPS_SHADER := "res://addons/gdmob/shaders/gdmob_standard_maps.gdshader"
 ## Masks for BaseMaterial3D.TextureChannel: red, green, blue, alpha, grey.
@@ -37,6 +41,22 @@ const _CHANNELS: Array[Vector4] = [Vector4(1, 0, 0, 0), Vector4(0, 1, 0, 0), Vec
 ##   that faces the wrong way or needs lifting to stand on the ground.
 ## [br]- [code]variants[/code] (Dictionary, mesh node name to int): which
 ##   outfit or body type wears each mesh. Unlisted meshes are worn by all.
+## [br]- [code]equipment[/code] (Dictionary, slot name to Array of options):
+##   for characters dressed from parts. Each option is a mesh node name, or
+##   an Array of names for an item made of several meshes:
+##   [code]{"head": ["CapA", "HelmetB"], "torso": ["Vest", ["Coat", "CoatBelt"]]}[/code].
+##   Unlisted meshes are the body. A member wears the body and one option
+##   per slot ([method MobCrowd.set_member_equipment]); every option is one
+##   mesh and draws in one MultiMesh however the options are combined. Not
+##   together with [code]variants[/code].
+## [br]- [code]masks[/code] (Dictionary, mask name to bones): body parts
+##   that can play a second clip over the main one
+##   ([method MobCrowd.play_overlay]), such as an upper body that aims or
+##   reloads while the legs walk. A mask is an Array of bone names, each
+##   standing for that bone and everything below it:
+##   [code]{"upper": ["Spine"]}[/code]. Give a Dictionary of bone name to
+##   weight instead to feather the join:
+##   [code]{"upper": {"Spine": 0.5, "Chest": 1.0}}[/code].
 ## [br]- [code]verify[/code] (bool, default true) and [code]max_error[/code]
 ##   (metres, default 0.005): fail the bake if the texture does not reproduce
 ##   the true skinning.
@@ -77,6 +97,19 @@ static func bake(root: Node, options: Dictionary = {}) -> MobRig:
 	var slot_bind: Array[Transform3D] = []
 	var reach := 0.0
 	var part_variants: Dictionary = options.get("variants", {})
+	var equipment: Dictionary = options.get("equipment", {})
+	var equip_of := {}  # mesh node name -> slot * 1024 + option
+	if not equipment.is_empty():
+		if not part_variants.is_empty():
+			push_error("MobBaker: use either 'variants' or 'equipment', not both")
+			return null
+		for slot_name in equipment:
+			var choices: Array = equipment[slot_name]
+			for o in choices.size():
+				var names: Array = choices[o] if choices[o] is Array else [choices[o]]
+				for mesh_name in names:
+					equip_of[String(mesh_name)] = rig.equip_slots.size() * 1024 + o
+			rig.equip_slots.append(String(slot_name))
 	var sources := []
 	var remaps := []
 	var materials := {}
@@ -93,6 +126,7 @@ static func bake(root: Node, options: Dictionary = {}) -> MobRig:
 		var baked := _bake_mesh(mi, remap, skeleton, slot_bone, slot_bind, materials)
 		rig.parts.append(baked[0])
 		rig.part_variants.append(part_variants.get(String(mi.name), -1))
+		rig.part_equip.append(equip_of.get(String(mi.name), -1))
 		reach = maxf(reach, baked[1])
 	if options.get("attachments", true):
 		for found in _attached_meshes(root, skeleton):
@@ -113,12 +147,70 @@ static func bake(root: Node, options: Dictionary = {}) -> MobRig:
 			var baked := _bake_attachment(mi, rest * found[2], slot_key[key], materials)
 			rig.parts.append(baked[0])
 			rig.part_variants.append(part_variants.get(String(mi.name), -1))
+			rig.part_equip.append(equip_of.get(String(mi.name), -1))
 			sources.append(baked[1])
 			remaps.append(PackedInt32Array([slot_key[key]]))
 			reach = maxf(reach, baked[2])
 	if rig.parts.is_empty():
 		push_error("MobBaker: no skinned MeshInstance3D uses %s" % skeleton.name)
 		return null
+	if equipment.is_empty():
+		rig.part_equip = PackedInt32Array()
+	else:
+		var baked_names := {}
+		for part in rig.parts:
+			baked_names[part.resource_name] = true
+		for mesh_name in equip_of:
+			if not baked_names.has(mesh_name):
+				push_error("MobBaker: equipment names '%s', which is not a baked mesh of this character" % mesh_name)
+				return null
+	# Masks. A masked bone takes the overlay clip's pose relative to the bone
+	# above the mask (its pivot), so that bone needs a slot of its own.
+	var mask_plans := []
+	var wanted_masks: Dictionary = options.get("masks", {})
+	for mask_name in wanted_masks:
+		var given = wanted_masks[mask_name]
+		var roots := {}  # bone index -> weight
+		for bone_name in given:
+			var bone := skeleton.find_bone(bone_name)
+			if bone < 0:
+				push_error("MobBaker: mask '%s' names bone '%s', which the skeleton does not have" % [mask_name, bone_name])
+				return null
+			roots[bone] = float(given[bone_name]) if given is Dictionary else 1.0
+		for bone: int in roots:
+			var above := skeleton.get_bone_parent(bone)
+			if above >= 0 and not roots.has(above):
+				var bind := skeleton.get_bone_global_rest(above).affine_inverse()
+				var key := "%d|%s" % [above, str(bind)]
+				if not slot_key.has(key):
+					slot_key[key] = slot_bone.size()
+					slot_bone.append(above)
+					slot_bind.append(bind)
+		mask_plans.append([String(mask_name), roots])
+	for plan in mask_plans:
+		var roots: Dictionary = plan[1]
+		var weights := PackedFloat32Array()
+		var pivots := PackedInt32Array()
+		for s in slot_bone.size():
+			# The nearest named bone above gives the weight, the topmost one
+			# gives the pivot.
+			var weight := -1.0
+			var top := -1
+			var at := slot_bone[s]
+			while at >= 0:
+				if roots.has(at):
+					if weight < 0.0:
+						weight = roots[at]
+					top = at
+				at = skeleton.get_bone_parent(at)
+			var pivot := -1
+			if top >= 0:
+				var above := skeleton.get_bone_parent(top)
+				if above >= 0:
+					pivot = slot_key["%d|%s" % [above, str(skeleton.get_bone_global_rest(above).affine_inverse())]]
+			weights.append(maxf(weight, 0.0))
+			pivots.append(pivot)
+		rig.masks.append({"name": plan[0], "weights": weights, "pivots": pivots})
 	var slots := slot_bone.size()
 	rig.slot_count = slots
 	for s in slots:
@@ -309,21 +401,24 @@ static func bake(root: Node, options: Dictionary = {}) -> MobRig:
 
 ## Joins the rig's parts into one mesh per variant with one surface per
 ## material. Parts worn by every variant are copied into each variant's mesh.
+## With equipment it is one mesh for the body and one per option instead.
 static func _merge_parts(rig: MobRig) -> void:
+	var equipped := rig.uses_equipment()
+	var tags := rig.part_equip if equipped else rig.part_variants
 	var ids := []
-	for v in rig.part_variants:
+	for v in tags:
 		if v >= 0 and not ids.has(v):
 			ids.append(v)
 	ids.sort()
-	if ids.is_empty():
-		ids = [-1]
+	if ids.is_empty() or (equipped and tags.has(-1)):
+		ids.push_front(-1)
 	var parts: Array[Mesh] = []
-	var variants := PackedInt32Array()
+	var kept := PackedInt32Array()
 	for id in ids:
 		var groups := {}  # [material, primitive] -> list of surface arrays
 		var names := PackedStringArray()
 		for pi in rig.parts.size():
-			if rig.part_variants[pi] >= 0 and rig.part_variants[pi] != id:
+			if tags[pi] != id and (equipped or tags[pi] >= 0):
 				continue
 			var part := rig.parts[pi]
 			names.append(part.resource_name)
@@ -333,16 +428,29 @@ static func _merge_parts(rig: MobRig) -> void:
 					groups[key] = []
 				groups[key].append(part.surface_get_arrays(s))
 		var mesh := ArrayMesh.new()
-		mesh.resource_name = names[0] if names.size() == 1 else ("variant_%d" % id if id >= 0 else "body")
+		if names.size() == 1:
+			mesh.resource_name = names[0]
+		elif id < 0:
+			mesh.resource_name = "body"
+		elif equipped:
+			mesh.resource_name = "%s_%d" % [rig.equip_slots[id / 1024], id % 1024]
+		else:
+			mesh.resource_name = "variant_%d" % id
 		var flags := (Mesh.ARRAY_CUSTOM_RGBA_FLOAT << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT) \
 				| (Mesh.ARRAY_CUSTOM_RGBA_FLOAT << Mesh.ARRAY_FORMAT_CUSTOM1_SHIFT)
 		for key in groups:
 			mesh.add_surface_from_arrays(key[1], _join(groups[key]), [], {}, flags)
 			mesh.surface_set_material(mesh.get_surface_count() - 1, key[0])
 		parts.append(mesh)
-		variants.append(id)
+		kept.append(id)
 	rig.parts = parts
-	rig.part_variants = variants
+	if equipped:
+		rig.part_equip = kept
+		rig.part_variants = PackedInt32Array()
+		rig.part_variants.resize(kept.size())
+		rig.part_variants.fill(-1)
+	else:
+		rig.part_variants = kept
 
 
 ## Concatenates surface arrays. An array missing from some of them is filled
@@ -598,11 +706,6 @@ static func _simplify(surfaces: Array, target: int, posed: Array = []) -> Array:
 			r = island[r]
 		island[w] = r
 
-	var tri_count := tris.size() / 3
-	var alive := PackedByteArray()
-	alive.resize(tri_count)
-	var point_tris: Array[PackedInt32Array] = []
-	point_tris.resize(points.size())
 	# Positions of every point in every pose; pose 0 is the bind pose.
 	var poses: Array[PackedVector3Array] = [points]
 	for pose in posed:
@@ -612,6 +715,75 @@ static func _simplify(surfaces: Array, target: int, posed: Array = []) -> Array:
 			var w := point_wedge[i]
 			moved[i] = pose[wedge_surf[w]][w - offsets[wedge_surf[w]]]
 		poses.append(moved)
+	var done: Dictionary
+	if use_native and ClassDB.class_exists(&"MobCore"):
+		var flat := PackedVector3Array()
+		for pose in poses:
+			flat.append_array(pose)
+		done = ClassDB.instantiate(&"MobCore").simplify(flat, poses.size(), wedge_pos, wedge_surf, island, uvs, tris, target)
+	else:
+		done = _collapse(poses, wedge_pos, wedge_surf, island, uvs, tris, target)
+	tris = done.tris
+	var alive: PackedByteArray = done.alive
+	wedge_surf = done.wedge_surf
+	wedge_geo = done.wedge_geo
+	wedge_att = done.wedge_att
+	var tri_count := tris.size() / 3
+
+	# Rebuild each surface from the wedges still in use.
+	var geo_arrays := [Mesh.ARRAY_VERTEX, Mesh.ARRAY_NORMAL, Mesh.ARRAY_TANGENT, Mesh.ARRAY_CUSTOM0, Mesh.ARRAY_CUSTOM1]
+	var out := []
+	for s in surfaces.size():
+		var used := {}
+		var order := PackedInt32Array()
+		var indices := PackedInt32Array()
+		for t in tri_count:
+			if alive[t] == 0 or wedge_surf[tris[t * 3]] != s:
+				continue
+			for k in 3:
+				var w := tris[t * 3 + k]
+				if not used.has(w):
+					used[w] = order.size()
+					order.append(w)
+				indices.append(used[w])
+		var arrays := []
+		arrays.resize(Mesh.ARRAY_MAX)
+		var own_count: int = surfaces[s][Mesh.ARRAY_VERTEX].size()
+		for a in Mesh.ARRAY_MAX:
+			var own: Variant = surfaces[s][a]
+			if own == null or a == Mesh.ARRAY_INDEX:
+				continue
+			var per: int = own.size() / own_count
+			var made: Variant = own.duplicate()
+			made.resize(order.size() * per)
+			for i in order.size():
+				var from: int = wedge_geo[order[i]] if a in geo_arrays else wedge_att[order[i]]
+				var fs := wedge_surf[from]
+				var source: Variant = surfaces[fs][a]
+				if source == null:
+					continue
+				var o := (from - offsets[fs]) * per
+				for k in per:
+					made[i * per + k] = source[o + k]
+			arrays[a] = made
+		arrays[Mesh.ARRAY_INDEX] = indices
+		out.append(arrays)
+	return out
+
+
+## The collapse loop of [method _simplify], in GDScript. MobCore.simplify is
+## the same code in C++ and is used instead when the native core is present.
+## Returns the new triangles and wedges.
+static func _collapse(poses: Array[PackedVector3Array], wedge_pos: PackedInt32Array, wedge_surf: PackedInt32Array,
+		island: PackedInt32Array, uvs: PackedVector2Array, tris: PackedInt32Array, target: int) -> Dictionary:
+	var points := poses[0]
+	var wedge_geo := PackedInt32Array(range(wedge_surf.size()))
+	var wedge_att := PackedInt32Array(range(wedge_surf.size()))
+	var tri_count := tris.size() / 3
+	var alive := PackedByteArray()
+	alive.resize(tri_count)
+	var point_tris: Array[PackedInt32Array] = []
+	point_tris.resize(points.size())
 	var stride := poses.size() * 10
 	var quadrics := PackedFloat64Array()
 	quadrics.resize(points.size() * stride)
@@ -753,45 +925,7 @@ static func _simplify(surfaces: Array, target: int, posed: Array = []) -> Array:
 					pushed[n] = true
 					_push_edge(heap_cost, heap_data, quadrics, poses, version, v, n)
 
-	# Rebuild each surface from the wedges still in use.
-	var geo_arrays := [Mesh.ARRAY_VERTEX, Mesh.ARRAY_NORMAL, Mesh.ARRAY_TANGENT, Mesh.ARRAY_CUSTOM0, Mesh.ARRAY_CUSTOM1]
-	var out := []
-	for s in surfaces.size():
-		var used := {}
-		var order := PackedInt32Array()
-		var indices := PackedInt32Array()
-		for t in tri_count:
-			if alive[t] == 0 or wedge_surf[tris[t * 3]] != s:
-				continue
-			for k in 3:
-				var w := tris[t * 3 + k]
-				if not used.has(w):
-					used[w] = order.size()
-					order.append(w)
-				indices.append(used[w])
-		var arrays := []
-		arrays.resize(Mesh.ARRAY_MAX)
-		var own_count: int = surfaces[s][Mesh.ARRAY_VERTEX].size()
-		for a in Mesh.ARRAY_MAX:
-			var own: Variant = surfaces[s][a]
-			if own == null or a == Mesh.ARRAY_INDEX:
-				continue
-			var per: int = own.size() / own_count
-			var made: Variant = own.duplicate()
-			made.resize(order.size() * per)
-			for i in order.size():
-				var from: int = wedge_geo[order[i]] if a in geo_arrays else wedge_att[order[i]]
-				var fs := wedge_surf[from]
-				var source: Variant = surfaces[fs][a]
-				if source == null:
-					continue
-				var o := (from - offsets[fs]) * per
-				for k in per:
-					made[i * per + k] = source[o + k]
-			arrays[a] = made
-		arrays[Mesh.ARRAY_INDEX] = indices
-		out.append(arrays)
-	return out
+	return {"tris": tris, "alive": alive, "wedge_surf": wedge_surf, "wedge_pos": wedge_pos, "wedge_geo": wedge_geo, "wedge_att": wedge_att}
 
 
 static func _add_plane(q: PackedFloat64Array, o: int, n: Vector3, d: float, weight: float) -> void:

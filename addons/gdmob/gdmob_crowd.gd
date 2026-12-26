@@ -20,6 +20,10 @@ signal member_demoted(id: int, hero: Node3D)
 
 const MEMBERS_PER_ROW := 256
 const STRIDE := 20
+## Texels of the member table each member uses.
+const MEMBER_TEXELS := 5
+## Most equipment slots a member can have.
+const EQUIP_MAX := 8
 const REBASE_AFTER := 900.0
 
 ## The baked character every member of this crowd uses.
@@ -52,6 +56,13 @@ const REBASE_AFTER := 900.0
 @export var near_shadows := GeometryInstance3D.SHADOW_CASTING_SETTING_ON
 ## Shadow casting for the far tier.
 @export var far_shadows := GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+## Makes motion vectors follow the animation, not only where a member
+## stands, so TAA, FSR2 and motion blur do not smear swinging limbs. Each
+## instance is stamped with the frame number every frame. With per member
+## culling that is free, the buffers are written anyway. With cells it uploads
+## every cell every frame, which gives up the "standing members cost nothing"
+## side of cells, so prefer per member culling when this is on.
+@export var animated_motion_vectors := false
 ## Speed of the crowd clock. 0 pauses every member.
 @export var time_scale := 1.0
 
@@ -69,6 +80,7 @@ const REBASE_AFTER := 900.0
 @export var hero_interval := 6
 
 var _time := 0.0
+var _prev_time := 0.0
 var _frame := 0
 
 # Member columns, indexed by id.
@@ -76,11 +88,22 @@ var _alive := PackedByteArray()
 var _xform: Array[Transform3D] = []
 var _color := PackedColorArray()
 var _hidden := PackedByteArray()
-var _cell_of: Array[Vector3i] = []
 var _variant := PackedInt32Array()
+# Option worn in each equipment slot, EQUIP_MAX per member.
+var _equip := PackedInt32Array()
+# A member is drawn once per layer: one layer without equipment, else the
+# body plus one per slot. These two hold _layers entries per member.
+var _layers := 1
+var _cell_of: Array[Vector3i] = []
 var _index_in_cell := PackedInt32Array()
+var _group_drawn := PackedByteArray()
 # Animation state: 12 floats per member, mirrors the member texture.
 var _anim := PackedFloat32Array()
+# Overlay state: 8 floats per member, the member texture's last two texels.
+# (first row, frames, phase in frames at t0, frames per second) and
+# (mask + 1 or 0, fade start, fade seconds: positive in / negative out, loop).
+var _over := PackedFloat32Array()
+var _clip_c := PackedInt32Array()
 var _clip_a := PackedInt32Array()
 var _clip_b := PackedInt32Array()
 var _free: Array[int] = []
@@ -102,7 +125,8 @@ var _pm_capacity := 0
 var _pm_multimeshes: Array[MultiMesh] = []
 var _pm_instances: Array[MultiMeshInstance3D] = []
 var _pm_variants := 1
-## Members drawn per bucket by the last per member pass (variant * 2 + tier).
+## Members drawn per bucket by the last per member pass (group * 2 + tier,
+## see [method MobRig.get_group_count]).
 var bucket_counts := PackedInt32Array()
 
 var _heroes := {}
@@ -111,6 +135,7 @@ var _hero_pool: Array[Node3D] = []
 
 class Cell:
 	var coord: Vector3i
+	var layer := 0
 	var root: Node3D
 	var ids := PackedInt32Array()
 	var buffer := PackedFloat32Array()
@@ -124,12 +149,19 @@ func _ready() -> void:
 
 
 func _process(delta: float) -> void:
+	_prev_time = _time
 	_time += delta * time_scale
 	_frame += 1
 	if _time > REBASE_AFTER:
+		# The previous clock moves with the base, so the frame of a rebase
+		# still has true motion vectors.
+		_prev_time -= _time
 		_rebase()
+	var stamp := float(_frame % 1024) if animated_motion_vectors else -1.0
 	for mat in _materials:
 		mat.set_shader_parameter(&"gdmob_time", _time)
+		mat.set_shader_parameter(&"gdmob_prev_time", _prev_time)
+		mat.set_shader_parameter(&"gdmob_frame", stamp)
 	if hero_scene != null and _frame % maxi(1, hero_interval) == 0:
 		_update_heroes()
 	flush()
@@ -162,12 +194,17 @@ func add_member(xform: Transform3D, clip: StringName = &"", phase := 0.0, color 
 		_xform.append(xform)
 		_color.append(color)
 		_hidden.append(0)
-		_cell_of.append(Vector3i.ZERO)
 		_variant.append(variant)
-		_index_in_cell.append(-1)
+		for k in EQUIP_MAX:
+			_equip.append(0)
+		for k in _layers:
+			_cell_of.append(Vector3i.ZERO)
+			_index_in_cell.append(-1)
 		_clip_a.append(0)
 		_clip_b.append(0)
+		_clip_c.append(0)
 		_anim.resize(_anim.size() + 12)
+		_over.resize(_over.size() + 8)
 	else:
 		id = _free.pop_back()
 		_alive[id] = 1
@@ -175,6 +212,10 @@ func add_member(xform: Transform3D, clip: StringName = &"", phase := 0.0, color 
 		_color[id] = color
 		_hidden[id] = 0
 		_variant[id] = variant
+		for k in EQUIP_MAX:
+			_equip[id * EQUIP_MAX + k] = 0
+	for k in 8:
+		_over[id * 8 + k] = 0.0
 	_count += 1
 	var ci := maxi(0, rig.find_clip(clip)) if rig else 0
 	_set_clip(id, ci, phase, 1.0, 0.0)
@@ -183,10 +224,11 @@ func add_member(xform: Transform3D, clip: StringName = &"", phase := 0.0, color 
 			_pm_grow(id + 1)
 		_packer.set_transform(id, xform)
 		_packer.set_color(id, color)
-		_packer.set_variant(id, variant)
+		for layer in _layers:
+			_packer.set_group(id, layer, _group_of(id, layer))
 		_packer.set_drawn(id, true)
 	else:
-		_enter_cell(id, _coord(xform.origin, variant))
+		_enter(id)
 	return id
 
 
@@ -199,7 +241,7 @@ func remove_member(id: int) -> void:
 	if _packer:
 		_packer.set_drawn(id, false)
 	else:
-		_leave_cell(id)
+		_leave(id)
 	_alive[id] = 0
 	_free.append(id)
 	_count -= 1
@@ -219,12 +261,18 @@ func set_member_transform(id: int, xform: Transform3D) -> void:
 		_packer.set_transform(id, xform)
 		return
 	_xform[id] = xform
-	var coord := _coord(xform.origin, _variant[id])
-	if coord != _cell_of[id]:
-		_leave_cell(id)
-		_enter_cell(id, coord)
-	else:
-		_write_instance(_cells[coord], _index_in_cell[id], id)
+	var cx := floori(xform.origin.x / cell_size)
+	var cz := floori(xform.origin.z / cell_size)
+	for layer in _layers:
+		var k := id * _layers + layer
+		if _index_in_cell[k] < 0:
+			continue
+		var coord := Vector3i(cx, cz, _cell_of[k].z)
+		if coord != _cell_of[k]:
+			_leave_cell(id, layer)
+			_enter_cell(id, layer, coord)
+		else:
+			_write_instance(_cells[coord], _index_in_cell[k], id)
 
 
 ## Moves many members in one call. [param packed] holds 12 floats per id (the
@@ -256,7 +304,7 @@ func set_member_color(id: int, color: Color) -> void:
 	if _packer:
 		_packer.set_color(id, color)
 		return
-	_write_instance(_cells[_cell_of[id]], _index_in_cell[id], id)
+	_rewrite(id)
 
 
 ## Hides a member's crowd instance without removing it, for games that swap
@@ -266,7 +314,7 @@ func set_member_hidden(id: int, hidden: bool) -> void:
 	if _packer:
 		_packer.set_drawn(id, not hidden)
 		return
-	_write_instance(_cells[_cell_of[id]], _index_in_cell[id], id)
+	_rewrite(id)
 
 
 ## Starts a clip on a member, crossfading from what it was playing.
@@ -283,6 +331,61 @@ func play(id: int, clip: StringName, blend := 0.2, speed := 1.0, phase := 0.0) -
 		if player and player.has_animation(clip):
 			player.play(clip, blend, speed)
 			player.seek(phase, true)
+
+
+## Plays a second clip on part of the body, over whatever [method play] has
+## the rest doing: an upper body that aims, reloads or waves while the legs
+## keep walking. [param mask] names one of the rig's masks (the baker's
+## [code]masks[/code] option). The masked bones take the overlay clip's pose
+## relative to the bone above the mask, so the part stays attached and rides
+## the main clip's hips. It fades in over [param blend] seconds; a new
+## overlay on a member that already has one replaces it at once.
+## Drawn by the near tier only: the far tier shows the main clip.
+func play_overlay(id: int, clip: StringName, mask: StringName, blend := 0.2, speed := 1.0, phase := 0.0) -> void:
+	var ci := rig.find_clip(clip)
+	var mi := rig.find_mask(mask)
+	if ci < 0 or mi < 0:
+		push_warning("MobCrowd: unknown overlay clip '%s' or mask '%s'" % [clip, mask])
+		return
+	var p := id * 8
+	var c: Dictionary = rig.clips[ci]
+	var fresh := _overlay_strength(id) <= 0.0
+	_over[p] = c.start
+	_over[p + 1] = c.frames
+	# Phases are counted from the member's shared start time.
+	_over[p + 2] = phase * c.fps - (_time - _anim[id * 12 + 8]) * c.fps * speed
+	_over[p + 3] = c.fps * speed
+	_over[p + 4] = mi + 1
+	if fresh:
+		_over[p + 5] = _time
+		_over[p + 6] = blend
+	elif _over[p + 6] < 0.0:
+		# It was fading out: turn round from where it is.
+		var s := _overlay_strength(id)
+		_over[p + 6] = maxf(blend, 0.0001)
+		_over[p + 5] = _time - _unsmooth(s) * _over[p + 6]
+	_over[p + 7] = 1.0 if c.loop else 0.0
+	_clip_c[id] = ci
+	_write_member(id)
+
+
+## Fades a member's overlay out over [param blend] seconds.
+func stop_overlay(id: int, blend := 0.2) -> void:
+	var p := id * 8
+	var s := _overlay_strength(id)
+	if s <= 0.0:
+		return
+	if blend <= 0.0:
+		_over[p + 4] = 0.0
+	else:
+		_over[p + 6] = -blend
+		_over[p + 5] = _time - _unsmooth(1.0 - s) * blend
+	_write_member(id)
+
+
+## The clip a member's overlay is playing, or an empty name.
+func get_member_overlay(id: int) -> StringName:
+	return StringName(rig.clips[_clip_c[id]].name) if _overlay_strength(id) > 0.0 else &""
 
 
 ## Name of the clip a member is playing.
@@ -307,6 +410,7 @@ func set_member_speed(id: int, speed: float) -> void:
 	var c: Dictionary = rig.clips[_clip_a[id]]
 	_anim[o + 2] = _phase_now(id, 0)
 	_anim[o + 6] = _phase_now(id, 1)
+	_over[id * 8 + 2] = _overlay_phase(id)
 	_anim[o + 8] = _time
 	_anim[o + 3] = c.fps * speed
 	_write_member(id)
@@ -320,6 +424,8 @@ func get_bone_pose(id: int, bone: String) -> Transform3D:
 	var slot := rig.find_slot(bone)
 	if slot < 0:
 		return Transform3D.IDENTITY
+	if _overlay_weight(id, slot) > 0.0:
+		return (get_skin_transform(id, slot) * rig.slot_rests[slot]).orthonormalized()
 	var a := rig.sample_joint(slot, _clip_a[id], _phase_now(id, 0))
 	var fade := _fade_now(id)
 	if fade < 1.0:
@@ -330,6 +436,20 @@ func get_bone_pose(id: int, bone: String) -> Transform3D:
 ## Skinning transform of a slot for a member right now: the exact matrix the
 ## shader applies to vertices weighted to that slot, crossfade included.
 func get_skin_transform(id: int, slot: int) -> Transform3D:
+	var base := _base_skin(id, slot)
+	var weight := _overlay_weight(id, slot)
+	if weight <= 0.0:
+		return base
+	# The overlay pose, hung from the main clip's pivot bone.
+	var phase := _overlay_phase(id)
+	var over := rig.sample_slot(slot, _clip_c[id], phase)
+	var pivot: int = rig.masks[int(_over[id * 8 + 4]) - 1].pivots[slot]
+	if pivot >= 0:
+		over = _base_skin(id, pivot) * rig.sample_slot(pivot, _clip_c[id], phase).affine_inverse() * over
+	return MobRig.mix(base, over, weight)
+
+
+func _base_skin(id: int, slot: int) -> Transform3D:
 	var a := rig.sample_slot(slot, _clip_a[id], _phase_now(id, 0))
 	var fade := _fade_now(id)
 	if fade < 1.0:
@@ -337,9 +457,84 @@ func get_skin_transform(id: int, slot: int) -> Transform3D:
 	return a
 
 
+## How strongly the overlay shows right now, 0 to 1.
+func _overlay_strength(id: int) -> float:
+	var p := id * 8
+	if _over[p + 4] < 0.5:
+		return 0.0
+	var dur := _over[p + 6]
+	if dur == 0.0:
+		return 1.0
+	var s := clampf((_time - _over[p + 5]) / absf(dur), 0.0, 1.0)
+	s = s * s * (3.0 - 2.0 * s)
+	return 1.0 - s if dur < 0.0 else s
+
+
+func _overlay_weight(id: int, slot: int) -> float:
+	var s := _overlay_strength(id)
+	if s <= 0.0:
+		return 0.0
+	return s * rig.masks[int(_over[id * 8 + 4]) - 1].weights[slot]
+
+
+func _overlay_phase(id: int) -> float:
+	var p := id * 8
+	return _over[p + 2] + (_time - _anim[id * 12 + 8]) * _over[p + 3]
+
+
+## Inverse of the smoothstep the fades use, so a fade can turn round in place.
+func _unsmooth(s: float) -> float:
+	var lo := 0.0
+	var hi := 1.0
+	for i in 20:
+		var mid := (lo + hi) * 0.5
+		if mid * mid * (3.0 - 2.0 * mid) < s:
+			lo = mid
+		else:
+			hi = mid
+	return (lo + hi) * 0.5
+
+
 ## The variant (outfit or body type) a member wears.
 func get_member_variant(id: int) -> int:
 	return _variant[id]
+
+
+## Changes what a member wears in one equipment slot of a rig baked with the
+## [code]equipment[/code] option. [param slot] is the slot's name or index,
+## [param option] the index of the item in that slot's list, or -1 for
+## nothing. A new member wears option 0 in every slot.
+func set_member_equipment(id: int, slot: Variant, option: int) -> void:
+	var s: int = slot if slot is int else rig.find_equip_slot(slot)
+	if s < 0 or s >= mini(rig.equip_slots.size(), EQUIP_MAX):
+		push_error("MobCrowd: no equipment slot '%s'" % str(slot))
+		return
+	if _equip[id * EQUIP_MAX + s] == option:
+		return
+	_equip[id * EQUIP_MAX + s] = option
+	var layer := s + 1
+	var group := _group_of(id, layer)
+	if _packer:
+		_packer.set_group(id, layer, group)
+		return
+	if _index_in_cell[id * _layers + layer] >= 0:
+		_leave_cell(id, layer)
+	if group >= 0:
+		var at := _xform[id].origin
+		_enter_cell(id, layer, Vector3i(floori(at.x / cell_size), floori(at.z / cell_size), group))
+
+
+## Sets every slot at once: one option index per slot, in the order of
+## [member MobRig.equip_slots].
+func set_member_look(id: int, options: PackedInt32Array) -> void:
+	for s in mini(options.size(), rig.equip_slots.size()):
+		set_member_equipment(id, s, options[s])
+
+
+## The option a member wears in a slot (name or index), or -1 for nothing.
+func get_member_equipment(id: int, slot: Variant) -> int:
+	var s: int = slot if slot is int else rig.find_equip_slot(slot)
+	return _equip[id * EQUIP_MAX + s] if s >= 0 and s < EQUIP_MAX else -1
 
 
 ## The real scene standing in for a member, or null.
@@ -353,8 +548,18 @@ func flush() -> void:
 		_member_texture.update(_member_image)
 		_members_dirty = false
 	if _packer:
+		_packer.set_stamp(float(_frame % 1024) if animated_motion_vectors else -1.0)
 		_pack()
 		return
+	if animated_motion_vectors:
+		var stamp := float(_frame % 1024)
+		for cell: Cell in _cells.values():
+			var buf := cell.buffer
+			for i in cell.ids.size():
+				buf[i * STRIDE + 18] = stamp
+				buf[i * STRIDE + 19] = 1.0
+			cell.buffer = buf
+			_dirty_cells[cell.coord] = true
 	if _dirty_cells.is_empty():
 		return
 	for coord in _dirty_cells:
@@ -402,20 +607,16 @@ func _pm_grow(count: int) -> void:
 
 
 func _pm_build() -> void:
-	_pm_variants = 1
-	for v in rig.part_variants:
-		_pm_variants = maxi(_pm_variants, v + 1)
+	_pm_variants = rig.get_group_count()
 	var use_far := far_distance > 0.0
 	_packer.configure(_pm_variants, far_distance, max_distance,
 			rig.aabb.size.length() * 0.5 + cull_margin, rig.aabb.get_center().y)
-	var far_variants := rig.far_part_variants if not rig.far_parts.is_empty() else rig.part_variants
 	for variant in _pm_variants:
 		for tier in (2 if use_far else 1):
 			var meshes := _far_meshes if tier == 1 else _near_meshes
-			var tags := far_variants if tier == 1 else rig.part_variants
 			var rids := []
 			for i in meshes.size():
-				if not _wears(tags, i, variant):
+				if not _wears(i, variant, tier == 1):
 					continue
 				var mm := MultiMesh.new()
 				mm.transform_format = MultiMesh.TRANSFORM_3D
@@ -454,6 +655,8 @@ func _set_clip(id: int, clip: int, phase_seconds: float, speed: float, blend: fl
 		return
 	var o := id * 12
 	var c: Dictionary = rig.clips[clip]
+	# The shared start time moves to now, and the overlay's phase with it.
+	_over[id * 8 + 2] = _overlay_phase(id)
 	if blend > 0.0:
 		# The old clip keeps running as B while it fades out.
 		var old: Dictionary = rig.clips[_clip_a[id]]
@@ -481,11 +684,14 @@ func _write_member(id: int) -> void:
 	var row := id / MEMBERS_PER_ROW
 	if row >= _member_rows:
 		_grow_members(row + 1)
-	var x := (id % MEMBERS_PER_ROW) * 3
+	var x := (id % MEMBERS_PER_ROW) * MEMBER_TEXELS
 	var o := id * 12
+	var p := id * 8
 	_member_image.set_pixel(x, row, Color(_anim[o], _anim[o + 1], _anim[o + 2], _anim[o + 3]))
 	_member_image.set_pixel(x + 1, row, Color(_anim[o + 4], _anim[o + 5], _anim[o + 6], _anim[o + 7]))
 	_member_image.set_pixel(x + 2, row, Color(_anim[o + 8], _anim[o + 9], _anim[o + 10], _anim[o + 11]))
+	_member_image.set_pixel(x + 3, row, Color(_over[p], _over[p + 1], _over[p + 2], _over[p + 3]))
+	_member_image.set_pixel(x + 4, row, Color(_over[p + 4], _over[p + 5], _over[p + 6], _over[p + 7]))
 	_members_dirty = true
 
 
@@ -493,9 +699,9 @@ func _grow_members(rows: int) -> void:
 	var new_rows := maxi(4, _member_rows)
 	while new_rows < rows:
 		new_rows *= 2
-	var img := Image.create_empty(MEMBERS_PER_ROW * 3, new_rows, false, Image.FORMAT_RGBAF)
+	var img := Image.create_empty(MEMBERS_PER_ROW * MEMBER_TEXELS, new_rows, false, Image.FORMAT_RGBAF)
 	if _member_image:
-		img.blit_rect(_member_image, Rect2i(0, 0, MEMBERS_PER_ROW * 3, _member_rows), Vector2i.ZERO)
+		img.blit_rect(_member_image, Rect2i(0, 0, MEMBERS_PER_ROW * MEMBER_TEXELS, _member_rows), Vector2i.ZERO)
 	_member_image = img
 	_member_rows = new_rows
 	_member_texture = ImageTexture.create_from_image(img)
@@ -511,6 +717,15 @@ func _rebase() -> void:
 		var o := id * 12
 		_anim[o + 2] = _phase_now(id, 0)
 		_anim[o + 6] = _phase_now(id, 1)
+		var p := id * 8
+		_over[p + 2] = _overlay_phase(id)
+		if _over[p + 7] > 0.5 and _over[p + 1] > 0.0:
+			_over[p + 2] = fposmod(_over[p + 2], _over[p + 1])
+		if _overlay_strength(id) <= 0.0:
+			_over[p + 4] = 0.0
+		elif absf(_time - _over[p + 5]) >= absf(_over[p + 6]):
+			_over[p + 6] = 0.0  # fully in: no fade left to remember
+		_over[p + 5] -= _time
 		var loop_a: bool = rig.clips[_clip_a[id]].loop
 		if loop_a:
 			_anim[o + 2] = fposmod(_anim[o + 2], _anim[o + 1])
@@ -527,38 +742,75 @@ func _rebase() -> void:
 
 # --- cells -------------------------------------------------------------------
 
-func _coord(pos: Vector3, variant: int) -> Vector3i:
-	return Vector3i(floori(pos.x / cell_size), floori(pos.z / cell_size), variant)
+func _coord(pos: Vector3, group: int) -> Vector3i:
+	return Vector3i(floori(pos.x / cell_size), floori(pos.z / cell_size), group)
 
 
 func _cell_origin(coord: Vector3i) -> Vector3:
 	return Vector3((coord.x + 0.5) * cell_size, 0.0, (coord.y + 0.5) * cell_size)
 
 
-func _enter_cell(id: int, coord: Vector3i) -> void:
+## The draw group of one of a member's layers, or -1 when that layer draws
+## nothing (an empty equipment slot, or a rig with no body mesh).
+func _group_of(id: int, layer: int) -> int:
+	var group := _variant[id]
+	if rig.uses_equipment():
+		group = 0 if layer == 0 else rig.get_equip_group(layer - 1, _equip[id * EQUIP_MAX + layer - 1])
+	if group < 0 or (group < _group_drawn.size() and _group_drawn[group] == 0):
+		return -1
+	return group
+
+
+func _enter(id: int) -> void:
+	var at := _xform[id].origin
+	var cx := floori(at.x / cell_size)
+	var cz := floori(at.z / cell_size)
+	for layer in _layers:
+		var group := _group_of(id, layer)
+		if group >= 0:
+			_enter_cell(id, layer, Vector3i(cx, cz, group))
+
+
+func _leave(id: int) -> void:
+	for layer in _layers:
+		if _index_in_cell[id * _layers + layer] >= 0:
+			_leave_cell(id, layer)
+
+
+## Writes a member's instance data again in every cell it is drawn in.
+func _rewrite(id: int) -> void:
+	for layer in _layers:
+		var k := id * _layers + layer
+		if _index_in_cell[k] >= 0:
+			_write_instance(_cells[_cell_of[k]], _index_in_cell[k], id)
+
+
+func _enter_cell(id: int, layer: int, coord: Vector3i) -> void:
 	var cell: Cell = _cells.get(coord)
 	if cell == null:
 		cell = _make_cell(coord)
+		cell.layer = layer
 	var index := cell.ids.size()
 	if index >= cell.capacity:
 		_grow_cell(cell, maxi(16, cell.capacity * 2))
 	cell.ids.append(id)
-	_cell_of[id] = coord
-	_index_in_cell[id] = index
+	_cell_of[id * _layers + layer] = coord
+	_index_in_cell[id * _layers + layer] = index
 	_write_instance(cell, index, id)
 
 
-func _leave_cell(id: int) -> void:
-	var cell: Cell = _cells[_cell_of[id]]
-	var index := _index_in_cell[id]
+func _leave_cell(id: int, layer: int) -> void:
+	var k := id * _layers + layer
+	var cell: Cell = _cells[_cell_of[k]]
+	var index := _index_in_cell[k]
 	var last := cell.ids.size() - 1
 	if index != last:
 		var moved := cell.ids[last]
 		cell.ids[index] = moved
-		_index_in_cell[moved] = index
+		_index_in_cell[moved * _layers + cell.layer] = index
 		_write_instance(cell, index, moved)
 	cell.ids.resize(last)
-	_index_in_cell[id] = -1
+	_index_in_cell[k] = -1
 	_dirty_cells[cell.coord] = true
 
 
@@ -591,6 +843,8 @@ func _write_instance(cell: Cell, index: int, id: int) -> void:
 	# Member index split in two so it survives half-float instance data.
 	buf[o + 16] = float(id % 1024)
 	buf[o + 17] = float(id / 1024)
+	buf[o + 18] = 0.0
+	buf[o + 19] = 0.0
 	cell.buffer = buf
 	_dirty_cells[cell.coord] = true
 
@@ -604,7 +858,7 @@ func _make_cell(coord: Vector3i) -> Cell:
 	add_child(cell.root, false, Node.INTERNAL_MODE_BACK)
 	var use_far := far_distance > 0.0
 	for i in _near_meshes.size():
-		if not _wears(rig.part_variants, i, coord.z):
+		if not _wears(i, coord.z, false):
 			continue
 		var mmi := _make_instance(cell, _near_meshes[i])
 		mmi.cast_shadow = near_shadows
@@ -613,9 +867,8 @@ func _make_cell(coord: Vector3i) -> Cell:
 		elif max_distance > 0.0:
 			mmi.visibility_range_end = max_distance
 	if use_far:
-		var far_variants := rig.far_part_variants if not rig.far_parts.is_empty() else rig.part_variants
 		for i in _far_meshes.size():
-			if not _wears(far_variants, i, coord.z):
+			if not _wears(i, coord.z, true):
 				continue
 			var mmi := _make_instance(cell, _far_meshes[i])
 			mmi.cast_shadow = far_shadows
@@ -626,9 +879,10 @@ func _make_cell(coord: Vector3i) -> Cell:
 	return cell
 
 
-## A part with no entry, or -1, is worn by every variant.
-func _wears(variants: PackedInt32Array, part: int, variant: int) -> bool:
-	return part >= variants.size() or variants[part] < 0 or variants[part] == variant
+## True when a draw group draws this part. A part tagged -1 is in every group.
+func _wears(part: int, group: int, far: bool) -> bool:
+	var tag := rig.get_part_group(part, far)
+	return tag < 0 or tag == group
 
 
 func _make_instance(cell: Cell, mesh: Mesh) -> MultiMeshInstance3D:
@@ -688,6 +942,20 @@ func _rebuild() -> void:
 		return
 	if _member_image == null:
 		_grow_members(1)
+	_layers = 1 + mini(rig.equip_slots.size(), EQUIP_MAX) if rig.uses_equipment() else 1
+	_cell_of.resize(_alive.size() * _layers)
+	_index_in_cell.resize(_alive.size() * _layers)
+	_index_in_cell.fill(-1)
+	# A group with no mesh (a rig whose every mesh is equipment has no body)
+	# is not worth a cell.
+	_group_drawn.resize(rig.get_group_count())
+	_group_drawn.fill(0)
+	for i in rig.parts.size():
+		var tag := rig.get_part_group(i)
+		if tag < 0:
+			_group_drawn.fill(1)
+		elif tag < _group_drawn.size():
+			_group_drawn[tag] = 1
 	for part in rig.parts:
 		_near_meshes.append(_own_mesh(part, false))
 	if far_distance > 0.0:
@@ -696,18 +964,20 @@ func _rebuild() -> void:
 			_far_meshes.append(_own_mesh(part, true))
 	if culling == 1:
 		_packer = ClassDB.instantiate(&"MobCore") if use_native and ClassDB.class_exists(&"MobCore") else MobPacker.new()
+		_packer.set_layers(_layers)
 		_pm_capacity = 0
 		_pm_grow(maxi(64, _alive.size()))
 		_pm_build()
 		for id in _alive.size():
 			_packer.set_transform(id, _xform[id])
 			_packer.set_color(id, _color[id])
-			_packer.set_variant(id, _variant[id])
+			for layer in _layers:
+				_packer.set_group(id, layer, _group_of(id, layer))
 			_packer.set_drawn(id, _alive[id] == 1 and _hidden[id] == 0)
 		return
 	for id in _alive.size():
 		if _alive[id] == 1:
-			_enter_cell(id, _coord(_xform[id].origin, _variant[id]))
+			_enter(id)
 
 
 ## A private copy of a rig mesh whose materials carry this crowd's textures.
@@ -716,6 +986,7 @@ func _own_mesh(part: Mesh, far: bool) -> Mesh:
 	for s in mesh.get_surface_count():
 		var mat: ShaderMaterial = mesh.surface_get_material(s)
 		mat.set_shader_parameter(&"gdmob_members", _member_texture)
+		mat.set_shader_parameter(&"gdmob_masks", rig.get_mask_texture())
 		mat.set_shader_parameter(&"gdmob_time", _time)
 		_materials.append(mat)
 	return mesh
@@ -740,6 +1011,7 @@ func _update_heroes() -> void:
 		return
 	# Only cells that can hold a member in range are scanned.
 	var candidates := []
+	var seen := {}  # a member with equipment is in several cells
 	var c0 := _coord(eye - Vector3(hero_distance, 0, hero_distance), 0)
 	var c1 := _coord(eye + Vector3(hero_distance, 0, hero_distance), 0)
 	for cell: Cell in _cells.values():
@@ -747,8 +1019,9 @@ func _update_heroes() -> void:
 		if c.x < c0.x or c.x > c1.x or c.y < c0.y or c.y > c1.y:
 			continue
 		for id in cell.ids:
-			if _heroes.has(id):
+			if _heroes.has(id) or seen.has(id):
 				continue
+			seen[id] = true
 			var d := _xform[id].origin.distance_to(eye)
 			if d <= hero_distance:
 				candidates.append([d, id])

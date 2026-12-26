@@ -14,7 +14,8 @@ const STRIDE := 20
 
 var _xf := PackedFloat32Array()
 var _color := PackedFloat32Array()
-var _variant := PackedInt32Array()
+var _group := PackedInt32Array()  # _layers per member, -1 = draws nothing
+var _layers := 1
 var _draw := PackedByteArray()
 var _count := 0
 
@@ -26,6 +27,7 @@ var _centre_y := 1.0
 var _buckets: Array = []
 var _buffers: Array[PackedFloat32Array] = []
 var _bounds := AABB()
+var _stamp := -1.0
 
 
 ## Grows storage to hold ids below [param count]. Buffers are reallocated, so
@@ -34,13 +36,16 @@ func resize(count: int) -> void:
 	_count = count
 	_xf.resize(count * 12)
 	_color.resize(count * 4)
-	_variant.resize(count)
+	var had := _group.size()
+	_group.resize(count * _layers)
+	for i in range(had, _group.size()):
+		_group[i] = 0
 	_draw.resize(count)
 	for i in _buffers.size():
 		_buffers[i].resize(count * STRIDE)
 
 
-## [param variants] x 2 buckets are used: index = variant * 2 + tier, where
+## [param variants] (draw groups) x 2 buckets are used: index = group * 2 + tier, where
 ## tier 0 is near and 1 is far. [param far_distance] 0 means no far tier and
 ## [param max_distance] 0 means no limit. [param radius] and
 ## [param centre_y] describe a sphere around a member for culling.
@@ -109,8 +114,28 @@ func set_color(id: int, color: Color) -> void:
 	_color[o + 3] = color.a
 
 
+## How many times a member is drawn: once, or once for the body plus once per
+## equipment slot. Call before [method resize]; it clears every group.
+func set_layers(layers: int) -> void:
+	_layers = maxi(1, layers)
+	_group.resize(_count * _layers)
+	_group.fill(0)
+
+
+## The draw group (variant, or body / equipment option) of one of a member's
+## layers. -1 draws nothing for that layer.
+func set_group(id: int, layer: int, group: int) -> void:
+	_group[id * _layers + layer] = group
+
+
 func set_variant(id: int, variant: int) -> void:
-	_variant[id] = variant
+	_group[id * _layers] = variant
+
+
+## A frame number written into every instance packed from now on, for motion
+## vectors that follow the animation; -1 writes none.
+func set_stamp(stamp: float) -> void:
+	_stamp = stamp
 
 
 ## False skips the member when packing (removed, hidden or promoted).
@@ -150,20 +175,26 @@ func pack(planes: PackedFloat32Array, eye: Vector3) -> PackedInt32Array:
 				break
 		if outside:
 			continue
-		var variant := clampi(_variant[id], 0, _variants - 1)
-		var bucket := variant * 2 + (1 if far2 > 0.0 and d2 >= far2 else 0)
-		var buf := _buffers[bucket]
-		var w := counts[bucket] * STRIDE
-		for k in 12:
-			buf[w + k] = _xf[o + k]
+		var tier := 1 if far2 > 0.0 and d2 >= far2 else 0
 		var c := id * 4
-		buf[w + 12] = _color[c]
-		buf[w + 13] = _color[c + 1]
-		buf[w + 14] = _color[c + 2]
-		buf[w + 15] = _color[c + 3]
-		buf[w + 16] = float(id % 1024)
-		buf[w + 17] = float(id / 1024)
-		counts[bucket] += 1
+		for layer in _layers:
+			var group := _group[id * _layers + layer]
+			if group < 0 or group >= _variants:
+				continue
+			var bucket := group * 2 + tier
+			var buf := _buffers[bucket]
+			var w := counts[bucket] * STRIDE
+			for k in 12:
+				buf[w + k] = _xf[o + k]
+			buf[w + 12] = _color[c]
+			buf[w + 13] = _color[c + 1]
+			buf[w + 14] = _color[c + 2]
+			buf[w + 15] = _color[c + 3]
+			buf[w + 16] = float(id % 1024)
+			buf[w + 17] = float(id / 1024)
+			buf[w + 18] = maxf(_stamp, 0.0)
+			buf[w + 19] = 1.0 if _stamp >= 0.0 else 0.0
+			counts[bucket] += 1
 		lo = lo.min(Vector3(x, y, z))
 		hi = hi.max(Vector3(x, y, z))
 	_bounds = AABB(lo, hi - lo).grow(_radius) if lo.x != INF else AABB()
